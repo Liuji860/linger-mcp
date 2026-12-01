@@ -2,6 +2,7 @@ import type {
   ApprovalEvaluation,
   ApprovalPolicyConfig,
   DecisionAnswerAction,
+  DecisionApprovalScope,
   DecisionKind,
   DecisionRequestedMessageCard,
 } from "./types.js";
@@ -395,7 +396,12 @@ export function validateManualDecision(
   decision: DecisionAnswerAction,
   humanConfirmed: boolean,
   policy: ApprovalPolicyConfig,
-  options?: { comment?: string; answers?: Record<string, string | string[]> },
+  options?: {
+    comment?: string;
+    answers?: Record<string, string | string[]>;
+    remember?: boolean;
+    approvalScope?: DecisionApprovalScope;
+  },
   nowMs: number = Date.now()
 ): { allowed: true } | { allowed: false; reason: string } {
   if (!card) {
@@ -431,8 +437,40 @@ export function validateManualDecision(
 
   const hasComment = Boolean(options?.comment && options.comment.trim().length > 0);
   const hasAnswers = Boolean(options?.answers && Object.keys(options.answers).length > 0);
+  const remember = Boolean(options?.remember);
+  const approvalScope = options?.approvalScope;
+
+  if (remember && (card.kind !== "connector_write" || decision !== "approve")) {
+    return {
+      allowed: false,
+      reason: 'remember=true is only valid with decision="approve" on a "connector_write" card.',
+    };
+  }
+  if (approvalScope && (card.kind !== "runtime_permission" || decision !== "approve")) {
+    return {
+      allowed: false,
+      reason: 'approval_scope is only valid with decision="approve" on a "runtime_permission" card.',
+    };
+  }
 
   if (LINGER_UI_ONLY_KINDS.has(card.kind)) {
+    if (card.kind === "browser_connection" && decision === "skipped") {
+      const relayPermitted = policy.mode === "relay" || policy.allowHumanConfirmedRelay;
+      if (!relayPermitted || !humanConfirmed) {
+        return {
+          allowed: false,
+          reason:
+            'Skipping Chrome pairing ("skipped") persists built-in browser preference and requires explicit human confirmation (human_confirmed=true in relay mode).',
+        };
+      }
+      if (hasAnswers || hasComment) {
+        return {
+          allowed: false,
+          reason: 'Card kind "browser_connection" forbids comment and answers when decision="skipped".',
+        };
+      }
+      return { allowed: true };
+    }
     if (decision !== "deny") {
       return {
         allowed: false,
@@ -469,6 +507,12 @@ export function validateManualDecision(
       if (hasComment) {
         return { allowed: false, reason: "TeamHub forbids comment when decision is approve." };
       }
+      if (remember && card.kind === "connector_write" && !card.connector_write?.can_remember) {
+        return {
+          allowed: false,
+          reason: 'remember=true requires connector_write.can_remember=true on the card.',
+        };
+      }
     }
     if (decision === "deny" && card.kind === "room_creation" && !hasComment) {
       return { allowed: false, reason: 'Denying a "room_creation" card requires a non-empty comment.' };
@@ -496,6 +540,21 @@ export function validateManualDecision(
     }
     if (decision === "approve" && hasComment) {
       return { allowed: false, reason: "TeamHub forbids comment when decision is approve." };
+    }
+    if (approvalScope === "task" || approvalScope === "always") {
+      const app = card.runtime_permission?.computer_app;
+      if (!app?.bundle_id?.trim() || !app?.computer_id?.trim()) {
+        return {
+          allowed: false,
+          reason: `approval_scope="${approvalScope}" requires runtime_permission.computer_app with bundle_id and computer_id.`,
+        };
+      }
+      if (approvalScope === "always" && !humanConfirmed) {
+        return {
+          allowed: false,
+          reason: 'approval_scope="always" grants persistent per-app desktop control and requires human_confirmed=true.',
+        };
+      }
     }
     return { allowed: true };
   }

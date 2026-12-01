@@ -197,6 +197,14 @@ export class LingerClient {
     return this.humanActorId;
   }
 
+  private decodeLocalIdentityKey(): Buffer {
+    const key = Buffer.from(this.config.localIdentityKey ?? "", "base64");
+    if (key.length !== 32) {
+      throw new Error("LINGER_LOCAL_IDENTITY_KEY must decode to exactly 32 bytes");
+    }
+    return key;
+  }
+
   /**
    * Verifies a local Linger installation before sending credentials or cached cookies
    * when LINGER_LOCAL_IDENTITY_KEY (32-byte standard base64) is configured.
@@ -205,10 +213,7 @@ export class LingerClient {
     if (!this.config.localIdentityKey || this.localIdentityVerified) {
       return;
     }
-    const key = Buffer.from(this.config.localIdentityKey, "base64");
-    if (key.length !== 32) {
-      throw new Error("LINGER_LOCAL_IDENTITY_KEY must decode to exactly 32 bytes");
-    }
+    const key = this.decodeLocalIdentityKey();
     const nonce = randomBytes(32).toString("base64url");
     const origin = this.config.localIdentityOrigin ?? new URL(this.config.baseUrl).origin;
     const expected = createHmac("sha256", key)
@@ -327,7 +332,62 @@ export class LingerClient {
     await this.login();
   }
 
+  private async saveSessionFromResponse(response: Response, emailHint?: string): Promise<void> {
+    const sessionCookie = extractSessionCookie(response.headers);
+    if (!sessionCookie) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error("Login succeeded but server did not return teamhub_session Set-Cookie");
+    }
+    const session = (await response.json()) as Session;
+    const actor = session.identity.actors.find((a) => a.kind === "human") ?? session.identity.actors[0];
+    if (!actor?.tenant_id) {
+      throw new Error("Login succeeded but account has no active Human Actor / Tenant");
+    }
+
+    this.cookie = sessionCookie;
+    this.tenantId = actor.tenant_id;
+    this.humanActorId = actor.id;
+
+    await this.sessionStore.save({
+      baseUrl: this.config.baseUrl,
+      email: emailHint ?? session.identity.account?.email,
+      cookie: sessionCookie,
+      expiresAt: session.expires_at,
+      tenantId: actor.tenant_id,
+      humanActorId: actor.id,
+    });
+  }
+
+  private async loginWithLocalSession(): Promise<void> {
+    const key = this.decodeLocalIdentityKey();
+    const nonce = randomBytes(32).toString("base64url");
+    const timestamp = Math.floor(Date.now() / 1000);
+    const origin = this.config.localIdentityOrigin ?? new URL(this.config.baseUrl).origin;
+    const proof = createHmac("sha256", key)
+      .update(`linger-local-session\n${nonce}\n${timestamp}\n${origin}`)
+      .digest("base64url");
+
+    const response = await this.rawFetch("/v0/local/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce, timestamp, proof }),
+    });
+    if (!response.ok) {
+      throw await this.buildApiError(response);
+    }
+    this.localIdentityVerified = true;
+    await this.saveSessionFromResponse(response, this.config.email);
+  }
+
   private async login(): Promise<void> {
+    if (
+      this.config.localIdentityKey &&
+      (!this.config.email || (!this.config.password && !this.config.keychainService))
+    ) {
+      await this.loginWithLocalSession();
+      return;
+    }
+
     const email = this.config.email;
     if (!email) {
       throw new Error("LINGER_EMAIL is required when no valid cached session exists");
@@ -354,29 +414,7 @@ export class LingerClient {
       throw await this.buildApiError(response);
     }
 
-    const sessionCookie = extractSessionCookie(response.headers);
-    if (!sessionCookie) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error("Login succeeded but server did not return teamhub_session Set-Cookie");
-    }
-    const session = (await response.json()) as Session;
-    const actor = session.identity.actors.find((a) => a.kind === "human") ?? session.identity.actors[0];
-    if (!actor?.tenant_id) {
-      throw new Error("Login succeeded but account has no active Human Actor / Tenant");
-    }
-
-    this.cookie = sessionCookie;
-    this.tenantId = actor.tenant_id;
-    this.humanActorId = actor.id;
-
-    await this.sessionStore.save({
-      baseUrl: this.config.baseUrl,
-      email,
-      cookie: sessionCookie,
-      expiresAt: session.expires_at,
-      tenantId: actor.tenant_id,
-      humanActorId: actor.id,
-    });
+    await this.saveSessionFromResponse(response, email);
   }
 
   private async rawFetch(path: string, init: RequestInit): Promise<Response> {

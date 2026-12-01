@@ -270,6 +270,13 @@ export type DecisionStatus =
   | "consumed"
   | "authorizing";
 
+export interface RuntimePermissionComputerApp {
+  bundle_id: string;
+  app_name: string;
+  computer_id: string;
+  can_remember: boolean;
+}
+
 export interface RuntimePermissionDecisionView {
   kind: "code" | "gui";
   title: string;
@@ -280,6 +287,7 @@ export interface RuntimePermissionDecisionView {
   patch?: string;
   page?: { url: string; title?: string; target_role?: string; target_name?: string };
   screenshot?: { url: string; width: number; height: number };
+  computer_app?: RuntimePermissionComputerApp;
 }
 
 export interface DecisionQuestionOption {
@@ -315,6 +323,7 @@ export interface ConnectorWriteDecisionView {
     format: string;
   };
   fields?: Array<{ label: string; value: string }>;
+  can_remember?: boolean;
 }
 
 export interface AgentChangeDecisionView {
@@ -375,12 +384,24 @@ export interface MessagePage {
 
 export type RoomRunState = "active" | "completed" | "aborted";
 
+export type RoomRunVisibilityKind =
+  | "foreground"
+  | "starting"
+  | "background_callback"
+  | "background_check"
+  | "background_proactive"
+  | "background_routine";
+
 export interface RoomRunStatus {
   run_id: string;
   room_id: string;
   replied: boolean;
   agent: { id: string; kind: "agent"; display_name: string };
   status: RoomRunState;
+  queued?: boolean;
+  visibility_kind?: RoomRunVisibilityKind;
+  queue_ahead?: number;
+  visibility_title?: string;
   event_ordinal: number;
   stop_reason?: string;
   created_at: string;
@@ -421,13 +442,16 @@ export interface RoomEventPage {
   has_more: boolean;
 }
 
-export type DecisionAnswerAction = "approve" | "deny" | "submit";
+export type DecisionApprovalScope = "once" | "task" | "always";
+export type DecisionAnswerAction = "approve" | "deny" | "submit" | "skipped";
 
 export interface DecisionRequest {
   expected_version: number;
   decision: DecisionAnswerAction;
   comment?: string;
   answers?: Record<string, string | string[]>;
+  remember?: boolean;
+  approval_scope?: DecisionApprovalScope;
 }
 
 export type ApprovalMode = "tiered" | "relay" | "manual";
@@ -512,6 +536,10 @@ export interface JobRecord {
   cursorSeq: number;
   runId?: string;
   runStatus?: RoomRunState;
+  runQueued?: boolean;
+  runVisibilityKind?: RoomRunVisibilityKind;
+  runQueueAhead?: number;
+  runVisibilityTitle?: string;
   replied: boolean;
   stopReason?: string;
   status: JobStatus;

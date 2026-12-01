@@ -40,7 +40,7 @@ function errorResult(err: unknown) {
 export function createLingerMcpServer(client: LingerClient, jobs: JobManager): McpServer {
   const server = new McpServer({
     name: "linger-mcp",
-    version: "0.1.1",
+    version: "0.1.2",
   });
 
   server.registerTool(
@@ -119,13 +119,21 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
         "Submit a decision for a pending Linger card (runtime_permission approve/deny, question submit with answers, or human-confirmed relay decisions). High-risk and Linger-UI-only cards are guarded by policy.",
       inputSchema: {
         decision_id: z.string().min(1).describe("Decision ID from pending_cards"),
-        decision: z.enum(["approve", "deny", "submit"]).describe("Decision action"),
+        decision: z.enum(["approve", "deny", "submit", "skipped"]).describe("Decision action"),
         expected_version: z.number().int().min(1).optional().describe("Card version for optimistic concurrency; auto-resolved if cached"),
-        comment: z.string().min(1).max(10000).optional().describe("Denial reason or note on question submission (forbidden on approve)"),
+        comment: z.string().min(1).max(10000).optional().describe("Denial reason or note on question submission (forbidden on approve/skipped)"),
         answers: z
           .record(z.union([z.string(), z.array(z.string())]))
           .optional()
           .describe("Map of question.id to chosen option id(s) or custom text when decision='submit'"),
+        remember: z
+          .boolean()
+          .optional()
+          .describe("For connector_write with can_remember=true: save always_allow for non-destructive writes"),
+        approval_scope: z
+          .enum(["once", "task", "always"])
+          .optional()
+          .describe("For runtime_permission approve: once, task, or always (always requires computer_app + human_confirmed=true)"),
         human_confirmed: z.boolean().optional().describe("Set true only when the human explicitly confirmed a relayed high-risk card in Codex"),
         room_id: z.string().min(1).optional().describe("Room ID for uncached card inspection"),
         message_id: z.string().min(1).optional().describe("Message ID for uncached card inspection"),
@@ -139,6 +147,8 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
           decision: args.decision,
           comment: args.comment,
           answers: args.answers,
+          remember: args.remember,
+          approvalScope: args.approval_scope,
           humanConfirmed: args.human_confirmed,
           roomId: args.room_id,
           messageId: args.message_id,

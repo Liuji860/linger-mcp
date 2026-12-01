@@ -11,6 +11,7 @@ import {
 import type {
   ApprovalEvaluation,
   DecisionAnswerAction,
+  DecisionApprovalScope,
   DecisionRequestedMessageCard,
   JobRecord,
   LingerMcpConfig,
@@ -505,6 +506,10 @@ export class JobManager {
       }
       job.runId = run.run_id;
       job.runStatus = run.status;
+      job.runQueued = run.queued;
+      job.runVisibilityKind = run.visibility_kind;
+      job.runQueueAhead = run.queue_ahead;
+      job.runVisibilityTitle = run.visibility_title;
       job.replied = run.replied;
       job.stopReason = run.stop_reason;
     }
@@ -634,6 +639,8 @@ export class JobManager {
     decision: DecisionAnswerAction;
     comment?: string;
     answers?: Record<string, string | string[]>;
+    remember?: boolean;
+    approvalScope?: DecisionApprovalScope;
     humanConfirmed?: boolean;
     roomId?: string;
     messageId?: string;
@@ -659,7 +666,12 @@ export class JobManager {
         input.decision,
         input.humanConfirmed ?? false,
         this.config.approvalPolicy,
-        { comment: input.comment, answers: input.answers }
+        {
+          comment: input.comment,
+          answers: input.answers,
+          remember: input.remember,
+          approvalScope: input.approvalScope,
+        }
       );
       if (!validation.allowed) {
         return {
@@ -682,6 +694,8 @@ export class JobManager {
           decision: input.decision,
           comment: input.comment,
           answers: input.answers,
+          ...(input.remember !== undefined ? { remember: input.remember } : {}),
+          ...(input.approvalScope !== undefined ? { approval_scope: input.approvalScope } : {}),
         });
 
         if (cached && updated.card) {
@@ -813,6 +827,10 @@ export class JobManager {
       agent_name: job.agentName,
       run_id: job.runId,
       run_status: job.runStatus,
+      ...(job.runQueued !== undefined ? { run_queued: job.runQueued } : {}),
+      ...(job.runVisibilityKind !== undefined ? { run_visibility_kind: job.runVisibilityKind } : {}),
+      ...(job.runQueueAhead !== undefined ? { run_queue_ahead: job.runQueueAhead } : {}),
+      ...(job.runVisibilityTitle !== undefined ? { run_visibility_title: job.runVisibilityTitle } : {}),
       replied: job.replied,
       stop_reason: job.stopReason,
       reply_text: replies.map((r) => r.text).join("\n\n"),

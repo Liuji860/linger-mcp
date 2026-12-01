@@ -274,4 +274,39 @@ test("validateManualDecision enforces strict card, mode, and kind/action rules",
     true
   );
   assert.equal(validateManualDecision(rtCard, "submit", false, tiered).allowed, false);
+
+  // browser_connection skipped requires relay + humanConfirmed and forbids comment/answers.
+  const browserCard = makeCard("browser_connection");
+  assert.equal(validateManualDecision(browserCard, "skipped", false, relay).allowed, false);
+  assert.equal(validateManualDecision(browserCard, "skipped", true, tiered).allowed, false);
+  assert.equal(validateManualDecision(browserCard, "skipped", true, relay, { comment: "no" }).allowed, false);
+  assert.equal(validateManualDecision(browserCard, "skipped", true, relay).allowed, true);
+
+  // connector_write remember=true requires can_remember=true and approve.
+  const writeNoRemember = makeCard("connector_write", {
+    connector_write: { kind: "change", app: "slack", title: "Update", account: "a", tool: "t", input: "{}", can_remember: false },
+  });
+  const writeRemember = makeCard("connector_write", {
+    connector_write: { kind: "change", app: "slack", title: "Update", account: "a", tool: "t", input: "{}", can_remember: true },
+  });
+  assert.equal(validateManualDecision(writeNoRemember, "approve", true, relay, { remember: true }).allowed, false);
+  assert.equal(validateManualDecision(writeRemember, "deny", true, relay, { remember: true }).allowed, false);
+  assert.equal(validateManualDecision(writeRemember, "approve", true, relay, { remember: true }).allowed, true);
+
+  // runtime_permission approval_scope=task/always requires computer_app, and always requires humanConfirmed.
+  const rtWithApp = makeCard("runtime_permission", {
+    runtime_permission: {
+      kind: "gui",
+      title: "Click Finder",
+      rationale: "Need file",
+      tool: "ui_exec",
+      input: "{}",
+      computer_app: { bundle_id: "com.apple.finder", app_name: "Finder", computer_id: "comp_1", can_remember: true },
+    },
+  });
+  assert.equal(validateManualDecision(rtCard, "approve", false, tiered, { approvalScope: "task" }).allowed, false);
+  assert.equal(validateManualDecision(rtWithApp, "approve", false, tiered, { approvalScope: "once" }).allowed, true);
+  assert.equal(validateManualDecision(rtWithApp, "approve", false, tiered, { approvalScope: "task" }).allowed, true);
+  assert.equal(validateManualDecision(rtWithApp, "approve", false, tiered, { approvalScope: "always" }).allowed, false);
+  assert.equal(validateManualDecision(rtWithApp, "approve", true, tiered, { approvalScope: "always" }).allowed, true);
 });

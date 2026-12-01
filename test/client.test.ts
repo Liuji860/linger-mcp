@@ -339,3 +339,88 @@ test("LingerClient login, 0600 cache, /v0/me 401 recovery, concurrent 401 safety
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("LingerClient supports passwordless local session via POST /v0/local/session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "linger-mcp-local-session-"));
+  const sessionFile = join(dir, "session.json");
+  const localKey = randomBytes(32);
+  let sawLocalSession = false;
+  let capturedOrigin = "";
+
+  const server = createServer(async (req, res) => {
+    const url = req.url ?? "/";
+    if (req.method === "POST" && url === "/v0/local/identity") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { nonce: string };
+      const proof = createHmac("sha256", localKey)
+        .update(`linger-local-identity\n${parsed.nonce}\n${capturedOrigin}`)
+        .digest("base64url");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ proof }));
+      return;
+    }
+    if (req.method === "POST" && url === "/v0/local/session") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        nonce: string;
+        timestamp: number;
+        proof: string;
+      };
+      assert.match(parsed.nonce, /^[A-Za-z0-9_-]{43}$/);
+      assert.equal(typeof parsed.timestamp, "number");
+      const expected = createHmac("sha256", localKey)
+        .update(`linger-local-session\n${parsed.nonce}\n${parsed.timestamp}\n${capturedOrigin}`)
+        .digest("base64url");
+      assert.equal(parsed.proof, expected);
+      sawLocalSession = true;
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Set-Cookie": "teamhub_session=local_tok_1; Path=/; HttpOnly; SameSite=Lax",
+      });
+      res.end(
+        JSON.stringify({
+          session_id: "sess_local_1",
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          identity: {
+            account_id: "acc_owner",
+            email: "owner@local.test",
+            actors: [{ id: "actor_owner", kind: "human", display_name: "Owner", tenant_id: "tenant_1" }],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    throw new Error("Unexpected server address");
+  }
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  capturedOrigin = baseUrl;
+
+  try {
+    const cfg = parseConfig({
+      LINGER_URL: baseUrl,
+      LINGER_LOCAL_IDENTITY_KEY: localKey.toString("base64"),
+      LINGER_SESSION_FILE: sessionFile,
+    });
+    const store = new SessionStore(sessionFile);
+    const client = new LingerClient(cfg, store);
+    await client.ensureSession();
+    assert.equal(sawLocalSession, true);
+    assert.equal(client.getHumanActorId(), "actor_owner");
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
