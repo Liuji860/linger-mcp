@@ -23,7 +23,7 @@ export class SessionStore {
     let raw: string;
     try {
       const st = await lstat(this.filePath);
-      if (st.isSymbolicLink() || !st.isFile() || (st.mode & 0o077) !== 0) {
+      if (st.isSymbolicLink() || !st.isFile() || (process.platform !== "win32" && (st.mode & 0o077) !== 0)) {
         return null;
       }
       raw = await readFile(this.filePath, "utf8");

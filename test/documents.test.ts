@@ -157,13 +157,13 @@ test("sanitizeDownloadFilename and saveDownloadedFile enforce traversal safety a
 
     const dirStat = await stat(dlDir);
     const fileStat = await stat(path1);
-    assert.equal(dirStat.mode & 0o777, 0o700);
-    assert.equal(fileStat.mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal(dirStat.mode & 0o777, 0o700);
+    if (process.platform !== "win32") assert.equal(fileStat.mode & 0o777, 0o600);
 
     const realTarget = join(root, "real-dir");
     const linkDir = join(root, "link-dir");
     await mkdir(realTarget);
-    await symlink(realTarget, linkDir);
+    await symlink(realTarget, linkDir, process.platform === "win32" ? "junction" : "dir");
     await assert.rejects(() => saveDownloadedFile(linkDir, "doc_abc", "test.txt", Buffer.from("x")), /not a real directory/);
     await assert.rejects(() => saveDownloadedFile(`${linkDir}/`, "doc_abc", "test.txt", Buffer.from("x")), /not a real directory/);
   } finally {

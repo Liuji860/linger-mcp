@@ -174,7 +174,7 @@ args = ["/path/to/linger-mcp/dist/src/index.js"]
 tool_timeout_sec = 300
 
 [mcp_servers.linger.env]
-LINGER_URL = "http://localhost:8080"
+LINGER_URL = "http://localhost:3000"
 LINGER_EMAIL = "you@example.com"
 LINGER_KEYCHAIN_SERVICE = "linger-mcp"
 LINGER_ROOM_MODE = "bridge"
@@ -197,15 +197,19 @@ LINGER_APPROVAL_MODE = "tiered"
 | `linger_decide_card` | Validate policy constraints and call `POST /v0/decisions/{id}` with `expected_version` concurrency protection |
 | `linger_list_rooms` | List accessible Linger rooms |
 | `linger_read_room` | Read recent message context from a target room |
+| `linger_send_input` | Commit a follow-up room message for a running job; receipt and target Run remain unknown |
+| `linger_get_status` | Read cached task status and evidence-based activity without long polling |
 | `linger_cancel_job` | Cancel an in-progress Linger Agent Run |
 
 ---
+
+`linger_send_input` returns `dispatch_status=committed` and unknown delivery, execution, and target Run. The public API confirms message commit only: it may steer the current Run or queue a new Run; it does not confirm receipt or execution. Reuse the `idempotency_key` on retry. `linger_get_reply` accepts `after_cursor` for `new_replies` while retaining existing fields. Jobs and cursors are in-memory and do not survive MCP restart.
 
 ## Environment Variables
 
 | Variable | Default / Requirement | Description |
 | --- | --- | --- |
-| `LINGER_URL` | **Required** | Linger TeamHub server URL (non-loopback addresses require `https://` unless `LINGER_ALLOW_INSECURE_HTTP=true` is explicitly set) |
+| `LINGER_URL` | `http://localhost:3000` | Linger TeamHub server URL (non-loopback addresses require `https://` unless `LINGER_ALLOW_INSECURE_HTTP=true` is explicitly set) |
 | `LINGER_EMAIL` / `LINGER_PASSWORD` / `LINGER_KEYCHAIN_SERVICE` | Auth credentials | Account email and password (`LINGER_KEYCHAIN_SERVICE` is preferred on macOS over plaintext password) |
 | `LINGER_LOCAL_IDENTITY_KEY` / `LINGER_LOCAL_IDENTITY_ORIGIN` | Optional | 32-byte Base64 key and Web Origin for validating `POST /v0/local/identity` on local setups |
 | `LINGER_ROOM_MODE` | `bridge` | Room mode: `bridge` (dedicated `Codex Bridge` group room) or `direct` (1v1 direct chat) |
@@ -232,3 +236,7 @@ npm test
 ```
 
 Released under the [MIT License](./package.json).
+
+On Windows, deployment must configure and verify an ACL restricting the session cache directory and file to the current user. POSIX mode bits do not provide Windows ACL isolation. The deployment script or local installation is responsible for this prerequisite.
+
+After deployment, run `node scripts/verify-session-acl.mjs <path>` on both directory and file and confirm `ACL_OK`; the tool does not change ACLs.

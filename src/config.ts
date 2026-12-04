@@ -122,10 +122,7 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 export function parseConfig(env: NodeJS.ProcessEnv = process.env): LingerMcpConfig {
-  const rawUrl = env.LINGER_URL?.trim();
-  if (!rawUrl) {
-    throw new Error("LINGER_URL is required (e.g. http://localhost:8080)");
-  }
+  const rawUrl = env.LINGER_URL?.trim() || "http://localhost:3000";
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(rawUrl);

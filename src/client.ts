@@ -718,6 +718,10 @@ export class LingerClient {
     return this.fetchWithAuth<RoomEventPage>("GET", `/v0/rooms/${encodeURIComponent(roomId)}/events?${qs}`);
   }
 
+  async listPresentationEvents(roomId: string, runId: string, after: number): Promise<{items:Array<{event_ordinal:number|string; event:Record<string, unknown>}>;has_more:boolean}> {
+    return this.fetchWithAuth("GET", `/v0/rooms/${encodeURIComponent(roomId)}/runs/${encodeURIComponent(runId)}/runtime-presentation-events?after=${after}&limit=200`);
+  }
+
   async listRunStatuses(roomId: string): Promise<RoomRunStatusList> {
     return this.fetchWithAuth<RoomRunStatusList>("GET", `/v0/rooms/${encodeURIComponent(roomId)}/run-statuses`);
   }

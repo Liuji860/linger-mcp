@@ -174,7 +174,7 @@ args = ["/path/to/linger-mcp/dist/src/index.js"]
 tool_timeout_sec = 300
 
 [mcp_servers.linger.env]
-LINGER_URL = "http://localhost:8080"
+LINGER_URL = "http://localhost:3000"
 LINGER_EMAIL = "you@example.com"
 LINGER_KEYCHAIN_SERVICE = "linger-mcp"
 LINGER_ROOM_MODE = "bridge"
@@ -197,15 +197,19 @@ LINGER_APPROVAL_MODE = "tiered"
 | `linger_decide_card` | 按策略校验并发起 `POST /v0/decisions/{id}`（含 `expected_version` 并发保护） |
 | `linger_list_rooms` | 查看当前可见的 Room 列表 |
 | `linger_read_room` | 读取指定 Room 的历史与最新消息上下文 |
+| `linger_send_input` | Commit a follow-up room message for a running job; receipt and target Run remain unknown |
+| `linger_get_status` | Read cached task status and evidence-based activity without long polling |
 | `linger_cancel_job` | 取消运行中的 Linger Agent Run |
 
 ---
+
+`linger_send_input` 返回 `dispatch_status=committed`、`delivery_status=unknown`、`execution_status=unknown` 和 `target_run=unknown`。公开 API 仅证明消息提交；消息可能 steer 原 Run 或排队为新 Run，不能证明接收或执行。请在重试时复用 `idempotency_key`。`linger_get_reply` 可用 `after_cursor` 获取 `new_replies`，旧回复字段保持兼容。任务及游标保存在 MCP 进程内，重启后不可恢复。
 
 ## 环境变量说明
 
 | 变量 | 默认值 / 要求 | 说明 |
 | --- | --- | --- |
-| `LINGER_URL` | **必填** | Linger TeamHub 服务地址（非回环地址必须使用 `https://`，除非显式设置 `LINGER_ALLOW_INSECURE_HTTP=true`） |
+| `LINGER_URL` | `http://localhost:3000` | Linger TeamHub 服务地址（非回环地址必须使用 `https://`，除非显式设置 `LINGER_ALLOW_INSECURE_HTTP=true`） |
 | `LINGER_EMAIL` / `LINGER_PASSWORD` / `LINGER_KEYCHAIN_SERVICE` | 按认证方式配置 | 登录账号与密码（推荐优先使用 `LINGER_KEYCHAIN_SERVICE` 从 macOS 钥匙串读取） |
 | `LINGER_LOCAL_IDENTITY_KEY` / `LINGER_LOCAL_IDENTITY_ORIGIN` | 可选 | 本地安装时校验 `POST /v0/local/identity` 的 32 字节 Base64 密钥与 Web Origin |
 | `LINGER_ROOM_MODE` | `bridge` | 会话房间模式：`bridge`（独立 `Codex Bridge` 群聊）或 `direct`（1v1 单聊） |
@@ -232,3 +236,7 @@ npm test
 ```
 
 本项目基于 [MIT](./package.json) 协议开源。
+
+Windows 必须在部署时为会话缓存目录和文件配置仅当前用户可访问的 ACL；POSIX 权限位不能提供 Windows ACL 隔离。部署脚本或本地安装负责设置并验证此条件。
+
+部署后分别对目录和文件运行 `node scripts/verify-session-acl.mjs <path>`，确认输出 `ACL_OK`；本工具不自动更改 ACL。

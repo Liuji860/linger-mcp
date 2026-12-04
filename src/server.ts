@@ -95,6 +95,7 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
         "Poll an active or pending-approval Linger job for new replies, auto-inlined documents, pending decision cards, or completion. Set wait_for_followup=true on a completed job when waiting for a follow-up async delivery from the agent.",
       inputSchema: {
         job_id: z.string().min(1).describe("Job ID returned by linger_ask_agent"),
+        after_cursor: z.number().int().min(0).optional(),
         wait_seconds: z.number().int().min(0).max(300).optional().describe("Max seconds to wait during this poll (default 60)"),
         wait_for_followup: z
           .boolean()
@@ -104,13 +105,16 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
     },
     async (args) => {
       try {
-        const snapshot = await jobs.waitForJob(args.job_id, args.wait_seconds, args.wait_for_followup ?? false);
+        const snapshot = await jobs.waitForJob(args.job_id, args.wait_seconds, args.wait_for_followup ?? false, args.after_cursor);
         return jsonResult(snapshot);
       } catch (err) {
         return errorResult(err);
       }
     }
   );
+
+  server.registerTool("linger_get_status", { description: "Read cached task status and evidence-based progress without polling.", inputSchema: { job_id: z.string().min(1) } }, async ({job_id}) => { try { return jsonResult(jobs.getStatus(job_id)); } catch (err) { return errorResult(err); } });
+  server.registerTool("linger_send_input", { description: "Commit a room message for a running job; delivery and target run remain unknown.", inputSchema: {job_id:z.string().min(1), message:z.string().min(1).max(49000), idempotency_key:z.string().min(1).optional()} }, async ({job_id,message,idempotency_key}) => { try { return jsonResult(await jobs.sendInput(job_id,message,idempotency_key)); } catch (err) { return errorResult(err); } });
 
   server.registerTool(
     "linger_decide_card",

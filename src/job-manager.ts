@@ -78,6 +78,15 @@ export interface AgentDirectoryEntry {
 export interface JobResultSnapshot {
   job_id: string;
   status: JobRecord["status"];
+  task_state: string;
+  new_replies: JobResultSnapshot["replies"];
+  new_reply_count: number;
+  progress_changed: boolean;
+  reply_changed: boolean;
+  status_changed: boolean;
+  stage_changed: boolean;
+  next_cursor: number;
+  has_more: boolean;
   room_id: string;
   cursor_seq: number;
   agent_actor_id: string;
@@ -103,6 +112,8 @@ export interface JobResultSnapshot {
 
 export class JobManager {
   private readonly jobs = new Map<string, JobRecord>();
+  private readonly sendKeys = new Map<string, string>();
+  private readonly eventHasMore = new Map<string, boolean>();
   private readonly jobLocks = new Map<string, Promise<unknown>>();
   private readonly activeAgentRoomKeys = new Set<string>();
   private inFlightStarts = 0;
@@ -311,6 +322,7 @@ export class JobManager {
         status: "running",
         replies: [],
         replyMessageIds: new Set(),
+        replySequences: new Map(),
         cardsByMessageId: new Map(),
         processedCardVersions: new Map(),
         hydratedDocuments: new Map(),
@@ -337,21 +349,23 @@ export class JobManager {
   async waitForJob(
     jobId: string,
     waitSeconds?: number,
-    waitForFollowup: boolean = false
+    waitForFollowup: boolean = false,
+    afterCursor?: number
   ): Promise<JobResultSnapshot> {
-    return this.withJobLock(jobId, async () => {
+    {
       const job = this.jobs.get(jobId);
       if (!job) {
         throw new Error(`Unknown job_id "${jobId}"`);
       }
 
+      if (afterCursor !== undefined && afterCursor > job.cursorSeq) throw new LingerApiError(400, "INVALID_CURSOR", "Cursor is ahead of applied events");
       if (job.status === "aborted") {
-        return this.toSnapshot(job);
+        return this.toSnapshot(job, afterCursor);
       }
 
       const wasCompleted = job.status === "completed";
       if (wasCompleted && !waitForFollowup) {
-        return this.toSnapshot(job);
+        return this.toSnapshot(job, afterCursor);
       }
 
       if (wasCompleted && this.hasActiveJobForAgentInRoom(job.roomId, job.agentActorId, job.id)) {
@@ -384,30 +398,30 @@ export class JobManager {
             sawFollowupActivity = true;
           }
 
-          if (job.runStatus === "aborted") {
+          if ((job.status as string) === "aborted" || job.runStatus === "aborted") {
             job.status = "aborted";
             job.updatedAt = new Date().toISOString();
             this.pruneTerminalJobs(job.id);
-            return this.toSnapshot(job);
+            return this.toSnapshot(job, afterCursor);
           }
 
           if (this.collectPendingCards(job).length > 0) {
             job.status = "pending_approval";
             job.updatedAt = new Date().toISOString();
-            return this.toSnapshot(job);
+            return this.toSnapshot(job, afterCursor);
           }
 
           if (wasCompleted) {
             if ((job.replies.length > initialReplyCount || sawFollowupActivity) && job.runStatus === "completed") {
               job.status = "completed";
               job.updatedAt = new Date().toISOString();
-              return this.toSnapshot(job);
+              return this.toSnapshot(job, afterCursor);
             }
           } else if (job.runStatus === "completed") {
             job.status = "completed";
             job.updatedAt = new Date().toISOString();
             this.pruneTerminalJobs(job.id);
-            return this.toSnapshot(job);
+            return this.toSnapshot(job, afterCursor);
           }
 
           const remainingMs = deadline - Date.now();
@@ -417,39 +431,86 @@ export class JobManager {
           await sleep(Math.min(this.config.pollIntervalMs, remainingMs));
         } while (Date.now() < deadline);
 
+        if ((job.status as string) === "aborted") return this.toSnapshot(job, afterCursor);
         job.status =
           wasCompleted && job.runStatus !== "active" && job.runStatus !== undefined
             ? "completed"
             : "running";
         job.updatedAt = new Date().toISOString();
-        return this.toSnapshot(job);
+        return this.toSnapshot(job, afterCursor);
       } finally {
         job.followupWaiting = false;
-      }
-    });
-  }
-
-  private async drainRoomEvents(job: JobRecord): Promise<void> {
-    for (let pageCount = 0; pageCount < 500; pageCount++) {
-      const page = await this.client.listRoomEvents(job.roomId, job.cursorSeq, 200);
-      if (page.items.length === 0) {
-        break;
-      }
-      const prevCursor = job.cursorSeq;
-      for (const event of page.items) {
-        if (event.room_seq <= job.cursorSeq) {
-          continue;
-        }
-        await this.applyRoomEvent(job, event);
-        job.cursorSeq = event.room_seq;
-      }
-      if (!page.has_more || job.cursorSeq <= prevCursor) {
-        break;
       }
     }
   }
 
-  private async applyRoomEvent(job: JobRecord, event: RoomEventEnvelope): Promise<void> {
+  private recordActivity(job: JobRecord, at: string | undefined, source: string): void {
+    if (at && Number.isFinite(Date.parse(at)) && (!job.lastActivityAt || Date.parse(at) >= Date.parse(job.lastActivityAt))) { job.lastActivityAt = at; job.activitySource = source; }
+  }
+
+  getStatus(jobId: string): Record<string, unknown> {
+    const job = this.jobs.get(jobId);
+    if (!job) throw new LingerApiError(404, "JOB_NOT_FOUND", "Unknown job_id");
+    const last = job.replies.at(-1);
+    return { job_id: job.id, status: job.status, task_state: this.taskState(job), room_id: job.roomId, last_activity_at: job.lastActivityAt ?? null, activity_source: job.activitySource ?? null, current_stage: job.currentStage ?? null, stage_source: job.stageSource ?? null, stage_at: job.stageAt ?? null, last_worker_report: last?.raw_message ?? null, report_at: last?.created_at ?? null, pending_decision_count: this.collectPendingCards(job).length, latest_cursor: job.cursorSeq };
+  }
+
+  private taskState(job: JobRecord): string { return job.status === "pending_approval" ? "waiting_user_decision" : job.status; }
+
+  async sendInput(jobId: string, message: string, key?: string): Promise<Record<string, unknown>> {
+    const job = this.jobs.get(jobId);
+    if (!job) throw new LingerApiError(404, "JOB_NOT_FOUND", "Unknown job_id");
+    if (job.status !== "running") throw new LingerApiError(409, "JOB_NOT_RUNNING", "Job is not running");
+    if (!message.trim()) throw new LingerApiError(400, "INVALID_INPUT", "Message must not be blank");
+    const idempotencyKey = key ?? `mcp-${randomUUID()}`;
+    const scoped = `${job.roomId}:${idempotencyKey}`;
+    const existing = this.sendKeys.get(scoped);
+    if (existing !== undefined && existing !== message) throw new LingerApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used with different input");
+    this.sendKeys.set(scoped, message);
+    const room = await this.client.getRoom(job.roomId);
+    if (job.status !== "running") throw new LingerApiError(409, "JOB_NOT_RUNNING", "Job is not running");
+    const segments: MessageSegment[] = room.kind === "direct" ? [{type:"text",content:message}] : [{type:"reference",content:`@${job.agentName}`,target:job.agentActorId,target_type:"agent"},{type:"text",content:` ${message}`}];
+    let sent: Message;
+    try { sent = await this.client.sendMessage(job.roomId, segments, idempotencyKey); } catch (err) {
+      if (err instanceof LingerApiError) throw err;
+      throw new LingerApiError(0, "DELIVERY_UNKNOWN", `Message commit could not be confirmed; retry with idempotency_key ${idempotencyKey}`);
+    }
+    return {job_id:job.id, message_id:sent.id, room_id:job.roomId, idempotency_key:idempotencyKey, dispatch_status:"committed",delivery_status:"unknown",execution_status:"unknown",target_run:"unknown",hint:"Public API confirms message commit only; it may steer the current Run, queue a new Run, or have an uncertain outcome. Worker receipt and execution are not confirmed."};
+  }
+
+  private async drainRoomEvents(job: JobRecord): Promise<void> {
+    for (let pageCount = 0; pageCount < 500; pageCount++) {
+      const cursor = await this.withJobLock(job.id, async () => job.cursorSeq);
+      const page = await this.client.listRoomEvents(job.roomId, cursor, 200);
+      const resolved = new Map<string, Message | null>();
+      const presentations = new Map<number, Array<{event_ordinal:number|string; event:Record<string, unknown>}>>();
+      for (const event of page.items) {
+        if (event.payload.kind === "agent_run.status_changed" && "run" in event.payload) {
+          const run = event.payload.run as RoomRunStatus;
+          if (run.agent.id === job.agentActorId) presentations.set(event.room_seq, await this.fetchPresentation(job.roomId, run.run_id));
+        }
+        if (event.payload.kind === "card.changed" && typeof event.payload.message_id === "string") {
+          const id = event.payload.message_id;
+          try { resolved.set(id, await this.client.getMessage(job.roomId, id)); }
+          catch (err) { if (err instanceof LingerApiError && err.status === 404) resolved.set(id, null); else throw err; }
+        }
+      }
+      const advanced = await this.withJobLock(job.id, async () => {
+        if (this.jobs.get(job.id) !== job) return false;
+        const before = job.cursorSeq;
+        for (const event of [...page.items].sort((a,b) => a.room_seq - b.room_seq)) {
+          if (event.room_seq <= job.cursorSeq) continue;
+          this.applyRoomEvent(job, event, resolved, presentations.get(event.room_seq) ?? []);
+          job.cursorSeq = event.room_seq;
+        }
+        if (job.cursorSeq >= cursor) this.eventHasMore.set(job.id, page.has_more);
+        return job.cursorSeq > before;
+      });
+      if (!page.has_more || !advanced) break;
+    }
+  }
+
+  private applyRoomEvent(job: JobRecord, event: RoomEventEnvelope, resolved: Map<string, Message | null>, presentation: Array<{event_ordinal:number|string; event:Record<string, unknown>}>): void {
     const payload = event.payload;
     if (payload.kind === "message.created" && "message" in payload) {
       const msg = payload.message as Message;
@@ -462,7 +523,9 @@ export class JobManager {
       }
       if (msg.card && msg.card.intent === "decision_requested") {
         if (msg.card.requester.id === job.agentActorId) {
+          const hadPending = this.collectPendingCards(job).length > 0;
           job.cardsByMessageId.set(msg.id, msg.card);
+          if (hadPending !== (this.collectPendingCards(job).length > 0)) job.statusSeq = event.room_seq;
         }
         return;
       }
@@ -473,6 +536,8 @@ export class JobManager {
       ) {
         job.replyMessageIds.add(msg.id);
         job.replies.push(msg);
+        job.replySequences.set(msg.id, event.room_seq);
+        this.recordActivity(job, msg.created_at || event.occurred_at, "worker_message");
       }
       return;
     }
@@ -482,17 +547,8 @@ export class JobManager {
       if (!job.cardsByMessageId.has(messageId)) {
         return;
       }
-      try {
-        const updatedMessage = await this.client.getMessage(job.roomId, messageId);
-        if (updatedMessage.card) {
-          this.setCardIfNewer(job, updatedMessage.id, updatedMessage.card);
-        }
-      } catch (err) {
-        if (err instanceof LingerApiError && err.status === 404) {
-          return;
-        }
-        throw err;
-      }
+      const updatedMessage = resolved.get(messageId);
+      if (updatedMessage?.card) { const hadPending = this.collectPendingCards(job).length > 0; this.setCardIfNewer(job, messageId, updatedMessage.card); if (hadPending !== (this.collectPendingCards(job).length > 0)) job.statusSeq = event.room_seq; }
       return;
     }
 
@@ -504,6 +560,10 @@ export class JobManager {
       if (run.agent.id !== job.agentActorId) {
         return;
       }
+      this.recordActivity(job, run.updated_at || event.occurred_at, "run_status");
+      if (job.runStatus !== run.status || job.runId !== run.run_id) job.statusSeq = event.room_seq;
+      job.runEventSeq = event.room_seq;
+      this.applyPresentation(job, run.run_id, event.room_seq, run.updated_at || event.occurred_at, presentation.filter(item => Number(item.event_ordinal) <= Number(run.event_ordinal)));
       job.runId = run.run_id;
       job.runStatus = run.status;
       job.runQueued = run.queued;
@@ -515,6 +575,37 @@ export class JobManager {
     }
   }
 
+  private async fetchPresentation(roomId: string, runId: string): Promise<Array<{event_ordinal:number|string; event:Record<string, unknown>}>> {
+    const result: Array<{event_ordinal:number|string; event:Record<string, unknown>}> = [];
+    let after = 0;
+    for (let i=0;i<500;i++) {
+      let page;
+      try { page = await this.client.listPresentationEvents(roomId, runId, after); }
+      catch (err) { if (err instanceof LingerApiError && (err.status === 404 || err.status === 501)) return result; throw err; }
+      const before = after;
+      for (const item of page.items) { const n = Number(item.event_ordinal); if (Number.isSafeInteger(n) && n > after) { result.push(item); after = n; } }
+      if (!page.has_more || after <= before) return result;
+    }
+    throw new Error("Presentation pagination limit exceeded");
+  }
+
+  private applyPresentation(job: JobRecord, runId: string, seq: number, at: string, items: Array<{event_ordinal:number|string; event:Record<string, unknown>}>): void {
+    if (job.presentationRunId !== runId) { job.presentationRunId = runId; job.presentationOrdinal = 0; job.currentStage = undefined; job.stageSource = undefined; job.stageAt = undefined; }
+    for (const item of items) {
+      const ordinal = Number(item.event_ordinal);
+      if (!Number.isSafeInteger(ordinal) || ordinal <= (job.presentationOrdinal ?? 0)) continue;
+      const event = item.event;
+      let stage: string | undefined;
+      if (event.type === "plan.updated" && Array.isArray(event.steps)) {
+        const step = event.steps.find((v: any) => v && v.status === "in_progress" && typeof v.content === "string") as {content:string} | undefined;
+        stage = step?.content;
+      } else if ((event.type === "activity.started" || event.type === "activity.updated") && typeof (event.title ?? event.detail) === "string") stage = String(event.title ?? event.detail);
+      else if (event.type === "activity.finished" && typeof event.activity_id === "string" && event.activity_id === job.stageActivityId) { job.currentStage = undefined; job.stageSource = undefined; job.stageActivityId = undefined; job.stageAt = at; job.stageSeq = seq; }
+      if (stage) { job.currentStage = stage; job.stageSource = String(event.type); job.stageActivityId = typeof event.activity_id === "string" ? event.activity_id : undefined; job.stageAt = at; job.stageSeq = seq; }
+      job.presentationOrdinal = ordinal;
+    }
+  }
+
   private setCardIfNewer(job: JobRecord, messageId: string, nextCard: DecisionRequestedMessageCard): void {
     const existing = job.cardsByMessageId.get(messageId);
     if (!existing || nextCard.version >= existing.version) {
@@ -523,73 +614,35 @@ export class JobManager {
   }
 
   private async evaluateAndHandleCards(job: JobRecord): Promise<number> {
-    let approvedCount = 0;
-    for (const [messageId, card] of job.cardsByMessageId.entries()) {
-      if (card.requester.id !== job.agentActorId || card.status !== "pending") {
-        continue;
+    const candidates = await this.withJobLock(job.id, async () => {
+      const result: Array<{ messageId: string; card: DecisionRequestedMessageCard; evaluation: ApprovalEvaluation; key: string }> = [];
+      for (const [messageId, card] of job.cardsByMessageId) {
+        const key = `${card.decision_id}:${card.version}`;
+        if (card.requester.id !== job.agentActorId || card.status !== "pending" || job.processedCardVersions.has(key)) continue;
+        const evaluation = evaluateDecisionCard(card, this.config.approvalPolicy);
+        if (evaluation.action !== "auto_approve") continue;
+        job.processedCardVersions.set(key, "in_flight");
+        result.push({messageId, card, evaluation, key});
       }
-      const versionKey = `${card.decision_id}:${card.version}`;
-      if (job.processedCardVersions.has(versionKey)) {
-        continue;
-      }
-      const evaluation: ApprovalEvaluation = evaluateDecisionCard(card, this.config.approvalPolicy);
-      if (evaluation.action !== "auto_approve") {
-        continue;
-      }
-
-      try {
-        const updated = await this.client.decideDecision(card.decision_id, {
-          expected_version: card.version,
-          decision: "approve",
-        });
-        approvedCount++;
-        job.processedCardVersions.set(versionKey, "auto_approve");
-        if (updated.card) {
-          this.setCardIfNewer(job, messageId, updated.card);
-        }
-        // Reset runStatus so we wait for the post-approval Agent Run to finish.
-        if (job.runStatus === "completed") {
-          job.runStatus = undefined;
-        }
-        job.autoApprovals.push({
-          decision_id: card.decision_id,
-          version: card.version,
-          kind: card.kind,
-          title: card.title,
-          matched_rule: evaluation.matchedRule ?? "policy",
-          outcome: "approved",
-        });
-      } catch (err) {
-        if (err instanceof LingerApiError && err.status === 409) {
-          job.processedCardVersions.set(versionKey, "conflict");
-          const latest = await this.client.getMessage(job.roomId, messageId).catch(() => null);
-          if (latest?.card) {
-            this.setCardIfNewer(job, messageId, latest.card);
-          }
-          job.autoApprovals.push({
-            decision_id: card.decision_id,
-            version: card.version,
-            kind: card.kind,
-            title: card.title,
-            matched_rule: evaluation.matchedRule ?? "policy",
-            outcome: "conflict_or_expired",
-            error: err.message,
-          });
-        } else {
-          // Do not lock processedCardVersions on transient errors so the next poll can retry.
-          job.autoApprovals.push({
-            decision_id: card.decision_id,
-            version: card.version,
-            kind: card.kind,
-            title: card.title,
-            matched_rule: evaluation.matchedRule ?? "policy",
-            outcome: "error",
-            error: (err as Error).message,
-          });
-        }
-      }
+      return result;
+    });
+    let count = 0;
+    for (const {messageId, card, evaluation, key} of candidates) {
+      let updated: Message | null = null;
+      let error: unknown;
+      try { updated = await this.client.decideDecision(card.decision_id, {expected_version: card.version, decision: "approve"}); }
+      catch (err) { error = err; if (err instanceof LingerApiError && err.status === 409) updated = await this.client.getMessage(job.roomId, messageId).catch(() => null); }
+      await this.withJobLock(job.id, async () => {
+        if (this.jobs.get(job.id) !== job) return;
+        if (updated?.card) this.setCardIfNewer(job, messageId, updated.card);
+        const conflict = error instanceof LingerApiError && error.status === 409;
+        if (!error) { count++; job.processedCardVersions.set(key, "auto_approve"); if (job.runStatus === "completed") job.runStatus = undefined; }
+        else if (conflict) job.processedCardVersions.set(key, "conflict");
+        else job.processedCardVersions.delete(key);
+        job.autoApprovals.push({decision_id:card.decision_id,version:card.version,kind:card.kind,title:card.title,matched_rule:evaluation.matchedRule ?? "policy",outcome:!error ? "approved" : conflict ? "conflict_or_expired" : "error",...(error ? {error: (error as Error).message} : {})});
+      });
     }
-    return approvedCount;
+    return count;
   }
 
   private collectPendingCards(job: JobRecord): PendingCardInfo[] {
@@ -733,11 +786,11 @@ export class JobManager {
       }
     };
 
-    return cached ? this.withJobLock(cached.job.id, submit) : submit();
+    return submit();
   }
 
   async cancelJob(jobId: string): Promise<Record<string, unknown>> {
-    return this.withJobLock(jobId, async () => {
+    {
       const job = this.jobs.get(jobId);
       if (!job) {
         throw new Error(`Unknown job_id "${jobId}"`);
@@ -773,7 +826,7 @@ export class JobManager {
         canceled: true,
         receipt,
       };
-    });
+    }
   }
 
   async readDocument(input: {
@@ -786,10 +839,11 @@ export class JobManager {
     return readDocument(this.client, this.config, input);
   }
 
-  private async toSnapshot(job: JobRecord): Promise<JobResultSnapshot> {
+  private async toSnapshot(job: JobRecord, afterCursor?: number): Promise<JobResultSnapshot> {
+    const snapshotCursor = job.cursorSeq;
     const collectedRefs: ReplyDocumentRef[] = [];
     const fragmentsByMessage = extractBoundedMessageHtmlFragments(job.replies, this.config.inlineDocumentMaxChars);
-    const replies = job.replies.map((msg) => {
+    const replies = job.replies.filter(msg => (job.replySequences.get(msg.id) ?? 0) <= snapshotCursor).map((msg) => {
       const docs = extractMessageDocumentRefs(msg);
       collectedRefs.push(...docs);
       return {
@@ -821,8 +875,17 @@ export class JobManager {
     return {
       job_id: job.id,
       status: job.status,
+      task_state: this.taskState(job),
+      new_replies: replies.filter(r => (job.replySequences.get(r.message_id) ?? 0) > (afterCursor ?? 0)),
+      new_reply_count: replies.filter(r => (job.replySequences.get(r.message_id) ?? 0) > (afterCursor ?? 0)).length,
+      reply_changed: replies.some(r => (job.replySequences.get(r.message_id) ?? 0) > (afterCursor ?? 0)),
+      status_changed: (job.statusSeq ?? 0) > (afterCursor ?? 0),
+      stage_changed: (job.stageSeq ?? 0) > (afterCursor ?? 0),
+      progress_changed: (job.stageSeq ?? 0) > (afterCursor ?? 0),
+      next_cursor: snapshotCursor,
+      has_more: this.eventHasMore.get(job.id) ?? false,
       room_id: job.roomId,
-      cursor_seq: job.cursorSeq,
+      cursor_seq: snapshotCursor,
       agent_actor_id: job.agentActorId,
       agent_name: job.agentName,
       run_id: job.runId,

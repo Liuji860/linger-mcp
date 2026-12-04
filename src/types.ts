@@ -545,6 +545,18 @@ export interface JobRecord {
   status: JobStatus;
   replies: Message[];
   replyMessageIds: Set<string>;
+  replySequences: Map<string, number>;
+  lastActivityAt?: string;
+  activitySource?: string;
+  currentStage?: string;
+  stageSource?: string;
+  stageAt?: string;
+  stageActivityId?: string;
+  stageSeq?: number;
+  statusSeq?: number;
+  runEventSeq?: number;
+  presentationRunId?: string;
+  presentationOrdinal?: number;
   cardsByMessageId: Map<string, DecisionRequestedMessageCard>;
   processedCardVersions: Map<string, string>;
   hydratedDocuments?: Map<string, CachedDocumentEntry>;

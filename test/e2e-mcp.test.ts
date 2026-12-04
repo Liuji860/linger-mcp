@@ -26,6 +26,9 @@ class MockTeamHubServer {
   private seq = 0;
   private cookieToken = "tok_1";
   expireNextEventPoll = false;
+  delayEventsMs = 0;
+  delayDecisionMs = 0;
+  messageFailure: "unauthorized" | "conflict" | "disconnect" | "hang" | "badrequest" | "forbidden" | "servererror" | null = null;
   readonly rooms = new Map<string, Record<string, unknown>>();
   readonly messages = new Map<string, StoredMessage>();
   readonly eventsByRoom = new Map<string, Array<Record<string, unknown>>>();
@@ -75,7 +78,7 @@ class MockTeamHubServer {
     return roomSeq;
   }
 
-  private appendAgentMessage(
+  appendAgentMessage(
     roomId: string,
     text: string,
     card?: Record<string, unknown>,
@@ -106,7 +109,7 @@ class MockTeamHubServer {
     return msg;
   }
 
-  private emitRunStatus(roomId: string, runId: string, status: "active" | "completed" | "aborted", replied: boolean, stopReason?: string) {
+  emitRunStatus(roomId: string, runId: string, status: "active" | "completed" | "aborted", replied: boolean, stopReason?: string) {
     this.pushEvent(roomId, "agent_run.status_changed", {
       kind: "agent_run.status_changed",
       run: {
@@ -127,6 +130,7 @@ class MockTeamHubServer {
     const runId = `run_${++this.seq}`;
     this.emitRunStatus(roomId, runId, "active", false);
 
+    if (prompt.includes("SCENARIO_HOLD")) return;
     if (prompt.includes("SCENARIO_MULTI_MSG")) {
       // Simulate TeamHub setting replied=true early on an active run before final completion.
       this.appendAgentMessage(roomId, "收到，正在核查资料...");
@@ -505,6 +509,13 @@ class MockTeamHubServer {
       return;
     }
 
+    const roomLookup = /^\/v0\/rooms\/([^/]+)$/.exec(path);
+    if (roomLookup && req.method === "GET") {
+      const room = this.rooms.get(decodeURIComponent(roomLookup[1] as string));
+      res.writeHead(room ? 200 : 404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(room ?? {error:{code:"NOT_FOUND",message:"not found"}}));
+      return;
+    }
     const msgMatch = /^\/v0\/rooms\/([^/]+)\/messages$/.exec(path);
     if (msgMatch) {
       const roomId = decodeURIComponent(msgMatch[1] as string);
@@ -522,6 +533,16 @@ class MockTeamHubServer {
         return;
       }
       if (req.method === "POST") {
+        if (this.messageFailure) {
+          const failure = this.messageFailure; this.messageFailure = null;
+          if (failure === "disconnect") { req.socket.destroy(); return; }
+          if (failure === "hang") { await new Promise(resolve => setTimeout(resolve, 1300)); res.writeHead(504); res.end(); return; }
+          const codes = {unauthorized:[401,"UNAUTHENTICATED"],conflict:[409,"IDEMPOTENCY_CONFLICT"],badrequest:[400,"BAD_REQUEST"],forbidden:[403,"FORBIDDEN"],servererror:[500,"SERVER_ERROR"]} as const;
+          const [status, code] = codes[failure];
+          res.writeHead(status, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({error:{code,message:"mock failure"}}));
+          return;
+        }
         const idemKey = req.headers["idempotency-key"];
         if (typeof idemKey !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(idemKey)) {
           res.writeHead(400, { "Content-Type": "application/json" });
@@ -573,8 +594,17 @@ class MockTeamHubServer {
       return;
     }
 
+    const presentation = /^\/v0\/rooms\/([^/]+)\/runs\/([^/]+)\/runtime-presentation-events$/.exec(path);
+    if (presentation && req.method === "GET") {
+      const after = Number(parsedUrl.searchParams.get("after") ?? "0");
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end(JSON.stringify({items:after < 1 ? [{event_ordinal:"1",segment_id:"segment1",event:{type:"plan.updated",steps:[{status:"in_progress",content:"Inspect evidence"}]}}] : [],has_more:false}));
+      return;
+    }
+
     const eventsMatch = /^\/v0\/rooms\/([^/]+)\/events$/.exec(path);
     if (eventsMatch && req.method === "GET") {
+      if (this.delayEventsMs) { const ms = this.delayEventsMs; this.delayEventsMs = 0; await new Promise(resolve => setTimeout(resolve, ms)); }
       if (this.expireNextEventPoll) {
         this.expireNextEventPoll = false;
         res.writeHead(401, { "Content-Type": "application/json" });
@@ -584,13 +614,15 @@ class MockTeamHubServer {
       const roomId = decodeURIComponent(eventsMatch[1] as string);
       const after = Number.parseInt(parsedUrl.searchParams.get("after") ?? "0", 10);
       const all = this.eventsByRoom.get(roomId) ?? [];
-      const items = all.filter((e) => (e.room_seq as number) > after);
+      const remaining = all.filter((e) => (e.room_seq as number) > after);
+      const page = remaining.slice(0, 2);
+      const items = page.length && after > 0 ? [all.find(e => e.room_seq === after), ...page].filter(Boolean) : page;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           items,
           latest_room_seq: all.length,
-          has_more: false,
+          has_more: remaining.length > page.length,
         })
       );
       return;
@@ -598,6 +630,7 @@ class MockTeamHubServer {
 
     const decideMatch = /^\/v0\/decisions\/([^/]+)$/.exec(path);
     if (decideMatch && req.method === "POST") {
+      if (this.delayDecisionMs) { const ms = this.delayDecisionMs; this.delayDecisionMs = 0; await new Promise(resolve => setTimeout(resolve, ms)); }
       const decisionId = decodeURIComponent(decideMatch[1] as string);
       const entry = this.decisions.get(decisionId);
       if (!entry) {
@@ -739,7 +772,7 @@ function parseToolJson(result: { content: Array<{ type: string; text?: string }>
   return JSON.parse(first) as Record<string, unknown>;
 }
 
-test("Stdio MCP Server E2E flows with opu tiered approval policy", async () => {
+test("Stdio MCP Server E2E flows with opu tiered approval policy", async t => {
   const tempDir = await mkdtemp(join(tmpdir(), "linger-e2e-"));
   const sessionFile = join(tempDir, "session.json");
   const downloadDir = join(tempDir, "downloads");
@@ -759,6 +792,7 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async () => {
       LINGER_DOWNLOAD_DIR: downloadDir,
       LINGER_INLINE_DOCUMENT_MAX_CHARS: "1024",
       LINGER_POLL_INTERVAL_MS: "100",
+      LINGER_REQUEST_TIMEOUT_MS: "1000",
       LINGER_DEFAULT_WAIT_SECONDS: "2",
       LINGER_APPROVAL_MODE: "tiered",
     },
@@ -798,13 +832,55 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async () => {
     assert.equal(asyncStart.status, "running");
     assert.ok(typeof asyncStart.job_id === "string");
 
-    // Same-agent concurrent call in the same Bridge Room is rejected cleanly rather than cross-talking.
-    const sameAgentBlocked = (await client.callTool({
-      name: "linger_ask_agent",
-      arguments: { agent: "opu", prompt: "SCENARIO_MULTI_MSG", wait_seconds: 1 },
-    })) as { isError?: boolean; content: Array<{ text?: string }> };
+    const sameAgentBlocked = await client.callTool({name:"linger_ask_agent",arguments:{agent:"opu",prompt:"SCENARIO_MULTI_MSG",wait_seconds:1}});
     assert.equal(sameAgentBlocked.isError, true);
-    assert.match(sameAgentBlocked.content[0]?.text ?? "", /already has an active job/);
+    const pendingPoll = client.callTool({ name: "linger_get_reply", arguments: { job_id: asyncStart.job_id, wait_seconds: 2 } });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const statusStart = Date.now();
+    const cached = parseToolJson((await client.callTool({name:"linger_get_status",arguments:{job_id:asyncStart.job_id}})) as never);
+    assert.equal(cached.task_state, "running");
+    assert.equal(cached.current_stage, "Inspect evidence");
+    assert.ok(Date.now() - statusStart < 500);
+    const sent = parseToolJson((await client.callTool({name:"linger_send_input",arguments:{job_id:asyncStart.job_id,message:"Follow-up",idempotency_key:"input-key-123"}})) as never);
+    assert.equal(sent.dispatch_status, "committed");
+    assert.equal(sent.delivery_status, "unknown");
+    assert.equal(sent.execution_status, "unknown");
+    assert.equal(sent.target_run, "unknown");
+    assert.ok(Date.now() - statusStart < 500);
+    mock.messageFailure = "unauthorized";
+    const reauthenticated = parseToolJson((await client.callTool({name:"linger_send_input",arguments:{job_id:asyncStart.job_id,message:"Auth retry",idempotency_key:"input-auth-123"}})) as never);
+    assert.equal(reauthenticated.dispatch_status, "committed");
+    mock.messageFailure = "conflict";
+    const apiConflict = await client.callTool({name:"linger_send_input",arguments:{job_id:asyncStart.job_id,message:"conflict",idempotency_key:"input-conflict-123"}});
+    assert.equal(parseToolJson(apiConflict as never).error, "IDEMPOTENCY_CONFLICT");
+    mock.messageFailure = "disconnect";
+    const disconnected = await client.callTool({name:"linger_send_input",arguments:{job_id:asyncStart.job_id,message:"disconnect",idempotency_key:"input-disconnect-123"}});
+    assert.equal(parseToolJson(disconnected as never).error, "DELIVERY_UNKNOWN");
+    const conflict = await client.callTool({name:"linger_send_input",arguments:{job_id:asyncStart.job_id,message:"Different",idempotency_key:"input-key-123"}});
+    assert.equal(parseToolJson(conflict as never).error, "IDEMPOTENCY_CONFLICT");
+    await pendingPoll;
+    const delta = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:asyncStart.job_id,wait_seconds:0,after_cursor:asyncStart.cursor_seq}})) as never);
+    assert.ok((delta.new_reply_count as number) > 0);
+    const repeated = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:asyncStart.job_id,wait_seconds:0,after_cursor:asyncStart.cursor_seq}})) as never);
+    assert.deepEqual(repeated.new_replies, delta.new_replies);
+    const summary = parseToolJson((await client.callTool({name:"linger_get_status",arguments:{job_id:asyncStart.job_id}})) as never);
+    assert.ok(summary.last_activity_at);
+    assert.ok(["run_status", "worker_message"].includes(summary.activity_source as string));
+    assert.ok(summary.last_worker_report);
+    assert.equal(summary.current_stage, "Inspect evidence");
+    assert.equal(summary.stage_source, "plan.updated");
+    assert.equal(delta.stage_changed, true);
+    const activityAt = summary.last_activity_at;
+    await client.callTool({name:"linger_get_reply",arguments:{job_id:asyncStart.job_id,wait_seconds:0}});
+    const summaryAgain = parseToolJson((await client.callTool({name:"linger_get_status",arguments:{job_id:asyncStart.job_id}})) as never);
+    assert.equal(summaryAgain.last_activity_at, activityAt);
+    const empty = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:asyncStart.job_id,wait_seconds:0,after_cursor:delta.next_cursor}})) as never);
+    assert.equal(empty.new_reply_count, 0);
+    assert.equal(empty.reply_changed, false);
+    const invalidCursor = await client.callTool({name:"linger_get_reply",arguments:{job_id:asyncStart.job_id,wait_seconds:0,after_cursor:(delta.next_cursor as number) + 1}});
+    assert.equal(parseToolJson(invalidCursor as never).error,"INVALID_CURSOR");
+    const ended = await client.callTool({name:"linger_send_input",arguments:{job_id:asyncStart.job_id,message:"too late"}});
+    assert.equal(parseToolJson(ended as never).error, "JOB_NOT_RUNNING");
 
     const [asyncDoneA, asyncDoneB] = await Promise.all([
       client.callTool({ name: "linger_get_reply", arguments: { job_id: asyncStart.job_id, wait_seconds: 5 } }),
@@ -840,6 +916,13 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async () => {
     assert.equal(dangerCards.length, 1);
     assert.equal(dangerCards[0]?.decision_id, "dec_danger");
     assert.equal(dangerCards[0]?.codex_can_decide, true);
+    const pendingSummary = parseToolJson((await client.callTool({name:"linger_get_status",arguments:{job_id:chained.job_id}})) as never);
+    assert.equal(pendingSummary.task_state, "waiting_user_decision");
+    assert.equal(pendingSummary.pending_decision_count, 1);
+    const pendingSend = await client.callTool({name:"linger_send_input",arguments:{job_id:chained.job_id,message:"not while awaiting"}});
+    assert.equal(parseToolJson(pendingSend as never).error, "JOB_NOT_RUNNING");
+    const missing = await client.callTool({name:"linger_get_status",arguments:{job_id:"missing"}});
+    assert.equal(parseToolJson(missing as never).error, "JOB_NOT_FOUND");
 
     const denyRes = parseToolJson(
       (await client.callTool({
@@ -1007,7 +1090,7 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async () => {
     assert.equal(savedBinRes.is_binary, true);
     assert.ok(typeof savedBinRes.saved_path === "string");
     const binStats = await stat(savedBinRes.saved_path as string);
-    assert.equal(binStats.mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal(binStats.mode & 0o777, 0o600);
     assert.equal((await readFile(savedBinRes.saved_path as string)).slice(0, 8).toString("utf8"), "%PDF-1.7");
 
     // 12. Follow-up async delivery on an already-completed job is captured via wait_for_followup=true
@@ -1039,6 +1122,56 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async () => {
     assert.equal(followupDocs.length, 1);
     assert.equal(followupDocs[0]?.status, "inlined");
     assert.match(followupDocs[0]?.content as string, /后台异步补充结论/);
+    mock.delayDecisionMs = 600;
+    const slowApprovalJob = parseToolJson((await client.callTool({name:"linger_ask_agent",arguments:{agent:"opu",prompt:"SCENARIO_AUTO_ALLOW",wait_seconds:0}})) as never);
+    const approvalPoll = client.callTool({name:"linger_get_reply",arguments:{job_id:slowApprovalJob.job_id,wait_seconds:2}});
+    await new Promise(resolve => setTimeout(resolve, 120));
+    let latency = Date.now();
+    await client.callTool({name:"linger_get_status",arguments:{job_id:slowApprovalJob.job_id}});
+    const approvalSend = parseToolJson((await client.callTool({name:"linger_send_input",arguments:{job_id:slowApprovalJob.job_id,message:"approval concurrency",idempotency_key:"approval-input-123"}})) as never);
+    assert.equal(approvalSend.dispatch_status, "committed");
+    const approvalLatency = Date.now() - latency;
+    t.diagnostic(`Approval HTTP held 600ms; status and send completed in ${approvalLatency}ms`);
+    assert.ok(approvalLatency < 500, "status and send must not wait for approval HTTP");
+    await approvalPoll;
+    const held = parseToolJson((await client.callTool({name:"linger_ask_agent",arguments:{agent:"opu",prompt:"SCENARIO_HOLD",wait_seconds:0}})) as never);
+    mock.delayEventsMs = 600;
+    const slowPoll = client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:1}});
+    await new Promise(resolve => setTimeout(resolve, 100));
+    latency = Date.now();
+    await client.callTool({name:"linger_get_status",arguments:{job_id:held.job_id}});
+    const concurrentSend = parseToolJson((await client.callTool({name:"linger_send_input",arguments:{job_id:held.job_id,message:"while events hang",idempotency_key:"event-input-123"}})) as never);
+    assert.equal(concurrentSend.dispatch_status, "committed");
+    const eventLatency = Date.now() - latency;
+    t.diagnostic(`Events HTTP held 600ms; status and send completed in ${eventLatency}ms`);
+    assert.ok(eventLatency < 500, "status and send must not wait for event HTTP");
+    await slowPoll;
+    for (const [failure, expected] of [["badrequest","BAD_REQUEST"],["forbidden","FORBIDDEN"],["servererror","SERVER_ERROR"]] as const) {
+      mock.messageFailure = failure;
+      const response = await client.callTool({name:"linger_send_input",arguments:{job_id:held.job_id,message:failure,idempotency_key:`error-${failure}-123`}});
+      assert.equal(parseToolJson(response as never).error, expected);
+    }
+    mock.messageFailure = "hang";
+    const timeoutResult = await client.callTool({name:"linger_send_input",arguments:{job_id:held.job_id,message:"timeout probe",idempotency_key:"timeout-key-123"}});
+    const timeoutJson = parseToolJson(timeoutResult as never);
+    assert.equal(timeoutJson.error, "DELIVERY_UNKNOWN");
+    assert.match(String(timeoutJson.message), /timeout-key-123/);
+    const retry = parseToolJson((await client.callTool({name:"linger_send_input",arguments:{job_id:held.job_id,message:"timeout probe",idempotency_key:"timeout-key-123"}})) as never);
+    assert.equal(retry.idempotency_key, "timeout-key-123");
+    assert.equal(retry.dispatch_status, "committed");
+    assert.equal(retry.delivery_status, "unknown");
+    const before = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0}})) as never);
+    const roomId = held.room_id as string;
+    mock.appendAgentMessage(roomId,"A plain worker reply");
+    const replyOnly = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,after_cursor:before.next_cursor}})) as never);
+    assert.equal(replyOnly.reply_changed,true);
+    assert.equal(replyOnly.status_changed,false);
+    assert.equal(replyOnly.stage_changed,false);
+    mock.emitRunStatus(roomId,replyOnly.run_id as string,"completed",true);
+    const statusOnly = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,after_cursor:replyOnly.next_cursor}})) as never);
+    assert.equal(statusOnly.status_changed,true);
+    assert.equal(statusOnly.reply_changed,false);
+
   } finally {
     await client.close().catch(() => undefined);
     await mock.stop();

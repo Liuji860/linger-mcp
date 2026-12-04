@@ -218,6 +218,8 @@ test("LingerClient login, 0600 cache, /v0/me 401 recovery, concurrent 401 safety
 
   try {
     // Config rejects remote cleartext HTTP and embedded credentials, and parses regex quantifiers safely.
+    assert.equal(parseConfig({}).baseUrl, "http://localhost:3000");
+    assert.equal(parseConfig({ LINGER_URL: "http://127.0.0.1:1234" }).baseUrl, "http://127.0.0.1:1234");
     assert.throws(() => parseConfig({ LINGER_URL: "http://remote.example.com:8080" }), /cleartext http/);
     assert.throws(() => parseConfig({ LINGER_URL: "https://user:pass@remote.example.com" }), /credentials/);
     const cfgQuantifier = parseConfig({
@@ -242,7 +244,7 @@ test("LingerClient login, 0600 cache, /v0/me 401 recovery, concurrent 401 safety
     assert.equal(capturedOriginHeader, undefined);
 
     const fileStats = await stat(sessionFile);
-    assert.equal(fileStats.mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal(fileStats.mode & 0o777, 0o600);
 
     // Concurrent 401 responses should only perform ONE re-login (loginCalls: 2 -> 3), not clobber each other.
     forceConcurrent401 = true;
@@ -275,12 +277,17 @@ test("LingerClient login, 0600 cache, /v0/me 401 recovery, concurrent 401 safety
 
     // SessionStore refuses mismatched email, world-readable permissions, and symlinks.
     assert.equal(await store.load(baseUrl, "other@example.com"), null);
-    await chmod(sessionFile, 0o644);
-    assert.equal(await store.load(baseUrl, "user@example.com"), null);
+    if (process.platform !== "win32") {
+      await chmod(sessionFile, 0o644);
+      assert.equal(await store.load(baseUrl, "user@example.com"), null);
+    }
     const linkPath = join(dir, "session-link.json");
     await writeFile(join(dir, "real.json"), "{}", { mode: 0o600 });
-    await symlink(join(dir, "real.json"), linkPath);
-    assert.equal(await new SessionStore(linkPath).load(baseUrl), null);
+    if (process.platform !== "win32") {
+      await symlink(join(dir, "real.json"), linkPath);
+      assert.equal(await new SessionStore(linkPath).load(baseUrl), null);
+    }
+    assert.equal(await new SessionStore(dir).load(baseUrl), null);
 
     // 429 error propagates Retry-After cleanly.
     return429OnRooms = true;
