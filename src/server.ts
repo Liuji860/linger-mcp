@@ -40,7 +40,7 @@ function errorResult(err: unknown) {
 export function createLingerMcpServer(client: LingerClient, jobs: JobManager): McpServer {
   const server = new McpServer({
     name: "linger-mcp",
-    version: "0.1.2",
+    version: "0.2.0",
   });
 
   server.registerTool(
