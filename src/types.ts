@@ -525,6 +525,20 @@ export interface AutoApprovalAuditEntry {
 
 export type JobStatus = "running" | "completed" | "aborted" | "pending_approval";
 
+export interface InputReceipt {
+  job_id: string;
+  room_id: string;
+  message_id: string;
+  idempotency_key: string;
+  dispatch_status: "committed";
+  delivery_status: "unknown" | "worker_replied";
+  execution_status: "unknown";
+  target_run: "unknown";
+  committed_at: string;
+  worker_reply_id?: string;
+  worker_reply_at?: string;
+}
+
 export interface JobRecord {
   id: string;
   roomId: string;
@@ -546,6 +560,8 @@ export interface JobRecord {
   replies: Message[];
   replyMessageIds: Set<string>;
   replySequences: Map<string, number>;
+  inputReceipts?: Map<string, InputReceipt>;
+  inputReceiptSeq?: number;
   lastActivityAt?: string;
   activitySource?: string;
   currentStage?: string;

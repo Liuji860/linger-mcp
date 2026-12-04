@@ -40,7 +40,7 @@ function errorResult(err: unknown) {
 export function createLingerMcpServer(client: LingerClient, jobs: JobManager): McpServer {
   const server = new McpServer({
     name: "linger-mcp",
-    version: "0.2.0",
+    version: "0.2.1",
   });
 
   server.registerTool(
@@ -96,6 +96,7 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
       inputSchema: {
         job_id: z.string().min(1).describe("Job ID returned by linger_ask_agent"),
         after_cursor: z.number().int().min(0).optional(),
+        incremental_only: z.boolean().optional().describe("Requires after_cursor; return only new replies/documents and wake on relevant changes."),
         wait_seconds: z.number().int().min(0).max(300).optional().describe("Max seconds to wait during this poll (default 60)"),
         wait_for_followup: z
           .boolean()
@@ -105,7 +106,7 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
     },
     async (args) => {
       try {
-        const snapshot = await jobs.waitForJob(args.job_id, args.wait_seconds, args.wait_for_followup ?? false, args.after_cursor);
+        const snapshot = await jobs.waitForJob(args.job_id, args.wait_seconds, args.wait_for_followup ?? false, args.after_cursor, args.incremental_only ?? false);
         return jsonResult(snapshot);
       } catch (err) {
         return errorResult(err);
@@ -114,7 +115,7 @@ export function createLingerMcpServer(client: LingerClient, jobs: JobManager): M
   );
 
   server.registerTool("linger_get_status", { description: "Read cached task status and evidence-based progress without polling.", inputSchema: { job_id: z.string().min(1) } }, async ({job_id}) => { try { return jsonResult(jobs.getStatus(job_id)); } catch (err) { return errorResult(err); } });
-  server.registerTool("linger_send_input", { description: "Commit a room message for a running job; delivery and target run remain unknown.", inputSchema: {job_id:z.string().min(1), message:z.string().min(1).max(49000), idempotency_key:z.string().min(1).optional()} }, async ({job_id,message,idempotency_key}) => { try { return jsonResult(await jobs.sendInput(job_id,message,idempotency_key)); } catch (err) { return errorResult(err); } });
+  server.registerTool("linger_send_input", { description: "Commit a room input with an idempotency key. Check linger_get_status for a Worker reply explicitly linked to that exact message; Run and execution remain unknown.", inputSchema: {job_id:z.string().min(1), message:z.string().min(1).max(49000), idempotency_key:z.string().min(1).optional()} }, async ({job_id,message,idempotency_key}) => { try { return jsonResult(await jobs.sendInput(job_id,message,idempotency_key)); } catch (err) { return errorResult(err); } });
 
   server.registerTool(
     "linger_decide_card",

@@ -4,7 +4,7 @@
 
 **让 Codex Agent 通过 stdio MCP 无缝调度 [Linger](https://github.com/simplexai-labs/linger) 全套角色，将长耗时异步任务与分级审批策略收口成安全可控的工具层。**
 
-[![Version v0.2.0](https://img.shields.io/badge/Version-v0.2.0-0969DA?style=flat-square)](https://github.com/Liuji860/linger-mcp/releases/tag/v0.2.0)
+[![Version v0.2.1](https://img.shields.io/badge/Version-v0.2.1-0969DA?style=flat-square)](https://github.com/Liuji860/linger-mcp/releases/tag/v0.2.1)
 [![Linger Official](https://img.shields.io/badge/Linger-simplexai--labs%2Flinger-111315?style=flat-square&logo=github)](https://github.com/simplexai-labs/linger)
 ![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22.0.0-339933?style=flat-square&logo=node.js&logoColor=white)
 ![TypeScript 5.8](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
@@ -197,13 +197,17 @@ LINGER_APPROVAL_MODE = "tiered"
 | `linger_decide_card` | 按策略校验并发起 `POST /v0/decisions/{id}`（含 `expected_version` 并发保护） |
 | `linger_list_rooms` | 查看当前可见的 Room 列表 |
 | `linger_read_room` | 读取指定 Room 的历史与最新消息上下文 |
-| `linger_send_input` | Commit a follow-up room message for a running job; receipt and target Run remain unknown |
+| `linger_send_input` | Commit a follow-up input; check job status for an explicit Worker reply |
 | `linger_get_status` | Read cached task status and evidence-based activity without long polling |
 | `linger_cancel_job` | 取消运行中的 Linger Agent Run |
 
 ---
 
-`linger_send_input` 返回 `dispatch_status=committed`、`delivery_status=unknown`、`execution_status=unknown` 和 `target_run=unknown`。公开 API 仅证明消息提交；消息可能 steer 原 Run 或排队为新 Run，不能证明接收或执行。请在重试时复用 `idempotency_key`。`linger_get_reply` 可用 `after_cursor` 获取 `new_replies`，旧回复字段保持兼容。任务及游标保存在 MCP 进程内，重启后不可恢复。
+`linger_send_input` 的 `dispatch_status=committed` 只表示房间消息已提交。只有目标 Worker 通过 `reply_to_message_id` 直接回复这条消息，才在 `linger_get_status.input_receipts` 中显示 `delivery_status=worker_replied` 和回复 ID；不能据此确定目标 Run 或执行结果。提交不确定时须复用同一个 `idempotency_key` 重试。
+
+对 `linger_get_reply` 同时传 `after_cursor` 和 `incremental_only=true`：有新回复、状态、阶段或回执变化时提前返回；只返回该游标之后的新回复及其文档，无变化时 `changed=false`。下次传 `next_cursor`。省略 `incremental_only` 保留原完整回复字段。等待审批、取消和终态仍可立即返回。
+
+`linger_get_status` 只读缓存。摘要区分排队、等待决策和终态；当前阶段仅取自运行时事件，历史阶段另列。任务、回执及游标不跨 MCP 重启恢复。
 
 ## 环境变量说明
 

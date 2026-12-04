@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { evaluateDecisionCard, validateManualDecision } from "./approval-policy.js";
 import { LingerApiError, LingerClient } from "./client.js";
 import {
@@ -13,6 +13,7 @@ import type {
   DecisionAnswerAction,
   DecisionApprovalScope,
   DecisionRequestedMessageCard,
+  InputReceipt,
   JobRecord,
   LingerMcpConfig,
   Message,
@@ -30,6 +31,9 @@ import type {
 } from "./types.js";
 
 const MAX_TERMINAL_JOBS = 100;
+const MAX_INPUT_RECEIPTS = 50;
+const MAX_INPUT_KEYS = 10_000;
+const MAX_REPORT_CHARS = 600;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -82,6 +86,11 @@ export interface JobResultSnapshot {
   new_replies: JobResultSnapshot["replies"];
   new_reply_count: number;
   progress_changed: boolean;
+  input_receipt_changed: boolean;
+  response_mode: "full" | "incremental";
+  changed: boolean;
+  progress: ReturnType<JobManager["progressSummary"]>;
+  input_receipts: InputReceipt[];
   reply_changed: boolean;
   status_changed: boolean;
   stage_changed: boolean;
@@ -350,7 +359,8 @@ export class JobManager {
     jobId: string,
     waitSeconds?: number,
     waitForFollowup: boolean = false,
-    afterCursor?: number
+    afterCursor?: number,
+    incrementalOnly: boolean = false
   ): Promise<JobResultSnapshot> {
     {
       const job = this.jobs.get(jobId);
@@ -358,14 +368,17 @@ export class JobManager {
         throw new Error(`Unknown job_id "${jobId}"`);
       }
 
+      if (incrementalOnly && afterCursor === undefined) {
+        throw new LingerApiError(400, "CURSOR_REQUIRED", "incremental_only requires after_cursor");
+      }
       if (afterCursor !== undefined && afterCursor > job.cursorSeq) throw new LingerApiError(400, "INVALID_CURSOR", "Cursor is ahead of applied events");
       if (job.status === "aborted") {
-        return this.toSnapshot(job, afterCursor);
+        return this.toSnapshot(job, afterCursor, incrementalOnly);
       }
 
       const wasCompleted = job.status === "completed";
       if (wasCompleted && !waitForFollowup) {
-        return this.toSnapshot(job, afterCursor);
+        return this.toSnapshot(job, afterCursor, incrementalOnly);
       }
 
       if (wasCompleted && this.hasActiveJobForAgentInRoom(job.roomId, job.agentActorId, job.id)) {
@@ -402,26 +415,31 @@ export class JobManager {
             job.status = "aborted";
             job.updatedAt = new Date().toISOString();
             this.pruneTerminalJobs(job.id);
-            return this.toSnapshot(job, afterCursor);
+            return this.toSnapshot(job, afterCursor, incrementalOnly);
           }
 
           if (this.collectPendingCards(job).length > 0) {
             job.status = "pending_approval";
             job.updatedAt = new Date().toISOString();
-            return this.toSnapshot(job, afterCursor);
+            return this.toSnapshot(job, afterCursor, incrementalOnly);
           }
 
           if (wasCompleted) {
             if ((job.replies.length > initialReplyCount || sawFollowupActivity) && job.runStatus === "completed") {
               job.status = "completed";
               job.updatedAt = new Date().toISOString();
-              return this.toSnapshot(job, afterCursor);
+              return this.toSnapshot(job, afterCursor, incrementalOnly);
             }
           } else if (job.runStatus === "completed") {
             job.status = "completed";
             job.updatedAt = new Date().toISOString();
             this.pruneTerminalJobs(job.id);
-            return this.toSnapshot(job, afterCursor);
+            return this.toSnapshot(job, afterCursor, incrementalOnly);
+          }
+
+          if (incrementalOnly && this.deltaFlags(job, afterCursor!).changed) {
+            if (!wasCompleted || job.runStatus === "active") job.status = "running";
+            return this.toSnapshot(job, afterCursor, true);
           }
 
           const remainingMs = deadline - Date.now();
@@ -431,13 +449,13 @@ export class JobManager {
           await sleep(Math.min(this.config.pollIntervalMs, remainingMs));
         } while (Date.now() < deadline);
 
-        if ((job.status as string) === "aborted") return this.toSnapshot(job, afterCursor);
+        if ((job.status as string) === "aborted") return this.toSnapshot(job, afterCursor, incrementalOnly);
         job.status =
           wasCompleted && job.runStatus !== "active" && job.runStatus !== undefined
             ? "completed"
             : "running";
         job.updatedAt = new Date().toISOString();
-        return this.toSnapshot(job, afterCursor);
+        return this.toSnapshot(job, afterCursor, incrementalOnly);
       } finally {
         job.followupWaiting = false;
       }
@@ -448,34 +466,112 @@ export class JobManager {
     if (at && Number.isFinite(Date.parse(at)) && (!job.lastActivityAt || Date.parse(at) >= Date.parse(job.lastActivityAt))) { job.lastActivityAt = at; job.activitySource = source; }
   }
 
+  progressSummary(job: JobRecord) {
+    const last = job.replies.at(-1);
+    const text = last?.raw_message ?? null;
+    const stageActive = job.status === "running" && job.runStatus === "active" && !job.runQueued;
+    return {
+      task_state: this.taskState(job),
+      last_activity_at: job.lastActivityAt ?? null,
+      activity_source: job.activitySource ?? null,
+      current_stage: stageActive ? job.currentStage ?? null : null,
+      stage_source: stageActive ? job.stageSource ?? null : null,
+      stage_at: stageActive ? job.stageAt ?? null : null,
+      last_observed_stage: job.currentStage ?? null,
+      last_observed_stage_source: job.stageSource ?? null,
+      last_observed_stage_at: job.stageAt ?? null,
+      last_worker_report: text?.slice(0, MAX_REPORT_CHARS) ?? null,
+      report_truncated: (text?.length ?? 0) > MAX_REPORT_CHARS,
+      report_at: last?.created_at ?? null,
+      pending_decision_count: this.collectPendingCards(job).length,
+    };
+  }
+
   getStatus(jobId: string): Record<string, unknown> {
     const job = this.jobs.get(jobId);
     if (!job) throw new LingerApiError(404, "JOB_NOT_FOUND", "Unknown job_id");
-    const last = job.replies.at(-1);
-    return { job_id: job.id, status: job.status, task_state: this.taskState(job), room_id: job.roomId, last_activity_at: job.lastActivityAt ?? null, activity_source: job.activitySource ?? null, current_stage: job.currentStage ?? null, stage_source: job.stageSource ?? null, stage_at: job.stageAt ?? null, last_worker_report: last?.raw_message ?? null, report_at: last?.created_at ?? null, pending_decision_count: this.collectPendingCards(job).length, latest_cursor: job.cursorSeq };
+    return {
+      job_id: job.id, status: job.status, room_id: job.roomId, run_id: job.runId ?? null,
+      run_status: job.runStatus ?? null, run_queued: job.runQueued ?? null, ...this.progressSummary(job),
+      latest_cursor: job.cursorSeq, input_receipts: this.receipts(job),
+    };
   }
 
-  private taskState(job: JobRecord): string { return job.status === "pending_approval" ? "waiting_user_decision" : job.status; }
+  private taskState(job: JobRecord): string {
+    return job.status === "pending_approval" ? "waiting_user_decision"
+      : job.status === "running" && job.runQueued ? "queued"
+      : job.status;
+  }
+
+  private receipts(job: JobRecord): InputReceipt[] {
+    return [...(job.inputReceipts?.values() ?? [])].map(receipt => ({...receipt}));
+  }
+
+  private correlateWorkerReply(job: JobRecord, msg: Message, seq: number): void {
+    const input = msg.reply_to_message_id ? job.inputReceipts?.get(msg.reply_to_message_id) : undefined;
+    if (!input || input.worker_reply_id || msg.author.id !== job.agentActorId
+        || msg.room_id !== job.roomId || msg.message_kind !== "conversation") return;
+    input.delivery_status = "worker_replied";
+    input.worker_reply_id = msg.id;
+    input.worker_reply_at = msg.created_at;
+    job.inputReceiptSeq = Math.max(job.inputReceiptSeq ?? 0, seq);
+  }
+
+  private deltaFlags(job: JobRecord, cursor: number) {
+    const reply_changed = (job.replySequences.get(job.replies.at(-1)?.id ?? "") ?? 0) > cursor;
+    const status_changed = (job.statusSeq ?? 0) > cursor;
+    const stage_changed = (job.stageSeq ?? 0) > cursor;
+    const input_receipt_changed = (job.inputReceiptSeq ?? 0) > cursor;
+    return {reply_changed, status_changed, stage_changed, progress_changed: stage_changed,
+            input_receipt_changed, changed: reply_changed || status_changed || stage_changed || input_receipt_changed};
+  }
 
   async sendInput(jobId: string, message: string, key?: string): Promise<Record<string, unknown>> {
     const job = this.jobs.get(jobId);
     if (!job) throw new LingerApiError(404, "JOB_NOT_FOUND", "Unknown job_id");
-    if (job.status !== "running") throw new LingerApiError(409, "JOB_NOT_RUNNING", "Job is not running");
     if (!message.trim()) throw new LingerApiError(400, "INVALID_INPUT", "Message must not be blank");
     const idempotencyKey = key ?? `mcp-${randomUUID()}`;
     const scoped = `${job.roomId}:${idempotencyKey}`;
+    const signature = createHash("sha256").update(JSON.stringify([job.id, message])).digest("hex");
     const existing = this.sendKeys.get(scoped);
-    if (existing !== undefined && existing !== message) throw new LingerApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used with different input");
-    this.sendKeys.set(scoped, message);
+    if (existing !== undefined && existing !== signature) {
+      throw new LingerApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used for different input or job");
+    }
+    const cached = this.receipts(job).find(r => r.idempotency_key === idempotencyKey);
+    if (cached && existing === signature) return {...cached, reused: true};
+    if (job.status !== "running") throw new LingerApiError(409, "JOB_NOT_RUNNING", "Job is not running");
+    if (!this.sendKeys.has(scoped) && this.sendKeys.size >= MAX_INPUT_KEYS) {
+      this.sendKeys.delete(this.sendKeys.keys().next().value!);
+    }
+    this.sendKeys.set(scoped, signature);
     const room = await this.client.getRoom(job.roomId);
     if (job.status !== "running") throw new LingerApiError(409, "JOB_NOT_RUNNING", "Job is not running");
     const segments: MessageSegment[] = room.kind === "direct" ? [{type:"text",content:message}] : [{type:"reference",content:`@${job.agentName}`,target:job.agentActorId,target_type:"agent"},{type:"text",content:` ${message}`}];
     let sent: Message;
-    try { sent = await this.client.sendMessage(job.roomId, segments, idempotencyKey); } catch (err) {
+    try {
+      sent = await this.client.sendMessage(job.roomId, segments, idempotencyKey);
+    } catch (err) {
       if (err instanceof LingerApiError) throw err;
       throw new LingerApiError(0, "DELIVERY_UNKNOWN", `Message commit could not be confirmed; retry with idempotency_key ${idempotencyKey}`);
     }
-    return {job_id:job.id, message_id:sent.id, room_id:job.roomId, idempotency_key:idempotencyKey, dispatch_status:"committed",delivery_status:"unknown",execution_status:"unknown",target_run:"unknown",hint:"Public API confirms message commit only; it may steer the current Run, queue a new Run, or have an uncertain outcome. Worker receipt and execution are not confirmed."};
+    if (!sent.id || sent.room_id !== job.roomId) {
+      throw new LingerApiError(0, "DELIVERY_UNKNOWN", `Unexpected commit response; retry with idempotency_key ${idempotencyKey}`);
+    }
+    const receipts = (job.inputReceipts ??= new Map());
+    let receipt = receipts.get(sent.id);
+    if (!receipt) {
+      receipt = {
+        job_id: job.id, message_id: sent.id, room_id: job.roomId, idempotency_key: idempotencyKey,
+        dispatch_status: "committed", delivery_status: "unknown", execution_status: "unknown",
+        target_run: "unknown", committed_at: sent.created_at,
+      };
+      receipts.set(sent.id, receipt);
+      if (receipts.size > MAX_INPUT_RECEIPTS) receipts.delete(receipts.keys().next().value!);
+      const already = job.replies.find(m => m.reply_to_message_id === sent.id);
+      if (already) this.correlateWorkerReply(job, already, job.replySequences.get(already.id) ?? 0);
+    }
+    return {...receipt,
+      hint: "Commit is room persistence only. Worker reply linkage confirms a direct reply, not runtime delivery to a specific Run or execution."};
   }
 
   private async drainRoomEvents(job: JobRecord): Promise<void> {
@@ -483,11 +579,15 @@ export class JobManager {
       const cursor = await this.withJobLock(job.id, async () => job.cursorSeq);
       const page = await this.client.listRoomEvents(job.roomId, cursor, 200);
       const resolved = new Map<string, Message | null>();
-      const presentations = new Map<number, Array<{event_ordinal:number|string; event:Record<string, unknown>}>>();
+      const presentations = new Map<string, Array<{event_ordinal:number|string; event:Record<string, unknown>}>>();
       for (const event of page.items) {
         if (event.payload.kind === "agent_run.status_changed" && "run" in event.payload) {
           const run = event.payload.run as RoomRunStatus;
-          if (run.agent.id === job.agentActorId) presentations.set(event.room_seq, await this.fetchPresentation(job.roomId, run.run_id));
+          if (run.agent.id === job.agentActorId && !presentations.has(run.run_id)) {
+            presentations.set(run.run_id, await this.fetchPresentation(
+              job.roomId, run.run_id, job.presentationRunId === run.run_id ? job.presentationOrdinal ?? 0 : 0
+            ));
+          }
         }
         if (event.payload.kind === "card.changed" && typeof event.payload.message_id === "string") {
           const id = event.payload.message_id;
@@ -500,7 +600,8 @@ export class JobManager {
         const before = job.cursorSeq;
         for (const event of [...page.items].sort((a,b) => a.room_seq - b.room_seq)) {
           if (event.room_seq <= job.cursorSeq) continue;
-          this.applyRoomEvent(job, event, resolved, presentations.get(event.room_seq) ?? []);
+          const run = event.payload.kind === "agent_run.status_changed" ? event.payload.run as RoomRunStatus : undefined;
+          this.applyRoomEvent(job, event, resolved, run ? presentations.get(run.run_id) ?? [] : []);
           job.cursorSeq = event.room_seq;
         }
         if (job.cursorSeq >= cursor) this.eventHasMore.set(job.id, page.has_more);
@@ -538,6 +639,7 @@ export class JobManager {
         job.replies.push(msg);
         job.replySequences.set(msg.id, event.room_seq);
         this.recordActivity(job, msg.created_at || event.occurred_at, "worker_message");
+        this.correlateWorkerReply(job, msg, event.room_seq);
       }
       return;
     }
@@ -561,7 +663,8 @@ export class JobManager {
         return;
       }
       this.recordActivity(job, run.updated_at || event.occurred_at, "run_status");
-      if (job.runStatus !== run.status || job.runId !== run.run_id) job.statusSeq = event.room_seq;
+      if (job.runStatus !== run.status || job.runId !== run.run_id ||
+          job.runQueued !== run.queued || job.runQueueAhead !== run.queue_ahead) job.statusSeq = event.room_seq;
       job.runEventSeq = event.room_seq;
       this.applyPresentation(job, run.run_id, event.room_seq, run.updated_at || event.occurred_at, presentation.filter(item => Number(item.event_ordinal) <= Number(run.event_ordinal)));
       job.runId = run.run_id;
@@ -575,9 +678,8 @@ export class JobManager {
     }
   }
 
-  private async fetchPresentation(roomId: string, runId: string): Promise<Array<{event_ordinal:number|string; event:Record<string, unknown>}>> {
+  private async fetchPresentation(roomId: string, runId: string, after: number): Promise<Array<{event_ordinal:number|string; event:Record<string, unknown>}>> {
     const result: Array<{event_ordinal:number|string; event:Record<string, unknown>}> = [];
-    let after = 0;
     for (let i=0;i<500;i++) {
       let page;
       try { page = await this.client.listPresentationEvents(roomId, runId, after); }
@@ -590,7 +692,12 @@ export class JobManager {
   }
 
   private applyPresentation(job: JobRecord, runId: string, seq: number, at: string, items: Array<{event_ordinal:number|string; event:Record<string, unknown>}>): void {
-    if (job.presentationRunId !== runId) { job.presentationRunId = runId; job.presentationOrdinal = 0; job.currentStage = undefined; job.stageSource = undefined; job.stageAt = undefined; }
+    if (job.presentationRunId !== runId) {
+      if (job.currentStage) job.stageSeq = seq;
+      job.presentationRunId = runId;
+      job.presentationOrdinal = 0;
+      job.currentStage = job.stageSource = job.stageAt = job.stageActivityId = undefined;
+    }
     for (const item of items) {
       const ordinal = Number(item.event_ordinal);
       if (!Number.isSafeInteger(ordinal) || ordinal <= (job.presentationOrdinal ?? 0)) continue;
@@ -601,7 +708,17 @@ export class JobManager {
         stage = step?.content;
       } else if ((event.type === "activity.started" || event.type === "activity.updated") && typeof (event.title ?? event.detail) === "string") stage = String(event.title ?? event.detail);
       else if (event.type === "activity.finished" && typeof event.activity_id === "string" && event.activity_id === job.stageActivityId) { job.currentStage = undefined; job.stageSource = undefined; job.stageActivityId = undefined; job.stageAt = at; job.stageSeq = seq; }
-      if (stage) { job.currentStage = stage; job.stageSource = String(event.type); job.stageActivityId = typeof event.activity_id === "string" ? event.activity_id : undefined; job.stageAt = at; job.stageSeq = seq; }
+      if (stage) {
+        const activityId = typeof event.activity_id === "string" ? event.activity_id : undefined;
+        if (stage !== job.currentStage || String(event.type) !== job.stageSource || activityId !== job.stageActivityId) {
+          job.currentStage = stage; job.stageSource = String(event.type);
+          job.stageActivityId = activityId; job.stageAt = at; job.stageSeq = seq;
+        }
+      } else if (event.type === "plan.updated" && Array.isArray(event.steps) &&
+                 job.stageSource === "plan.updated" && job.currentStage) {
+        job.currentStage = job.stageSource = job.stageAt = undefined;
+        job.stageSeq = seq;
+      }
       job.presentationOrdinal = ordinal;
     }
   }
@@ -839,11 +956,21 @@ export class JobManager {
     return readDocument(this.client, this.config, input);
   }
 
-  private async toSnapshot(job: JobRecord, afterCursor?: number): Promise<JobResultSnapshot> {
+  private async toSnapshot(job: JobRecord, afterCursor?: number, incrementalOnly = false): Promise<JobResultSnapshot> {
     const snapshotCursor = job.cursorSeq;
+    const lower = afterCursor ?? 0;
+    const flags = this.deltaFlags(job, lower);
+    const progress = this.progressSummary(job);
+    const input_receipts = incrementalOnly && !flags.input_receipt_changed ? [] : this.receipts(job);
+    const pendingCards = this.collectPendingCards(job);
+    const autoApprovals = [...job.autoApprovals];
+    const hasMore = this.eventHasMore.get(job.id) ?? false;
+    const selected = incrementalOnly
+      ? job.replies.filter(msg => (job.replySequences.get(msg.id) ?? 0) > lower)
+      : job.replies;
     const collectedRefs: ReplyDocumentRef[] = [];
-    const fragmentsByMessage = extractBoundedMessageHtmlFragments(job.replies, this.config.inlineDocumentMaxChars);
-    const replies = job.replies.filter(msg => (job.replySequences.get(msg.id) ?? 0) <= snapshotCursor).map((msg) => {
+    const fragmentsByMessage = extractBoundedMessageHtmlFragments(selected, this.config.inlineDocumentMaxChars);
+    const replies = selected.map((msg) => {
       const docs = extractMessageDocumentRefs(msg);
       collectedRefs.push(...docs);
       return {
@@ -858,12 +985,20 @@ export class JobManager {
 
     const uniqueRefs = mergeDocumentRefs(collectedRefs);
     const hydratedCache = (job.hydratedDocuments ??= new Map());
-    const documents = await hydrateReplyDocuments(
-      this.client,
-      this.config,
-      uniqueRefs,
-      hydratedCache
-    );
+    const documentsPromise = uniqueRefs.length
+      ? hydrateReplyDocuments(this.client, this.config, uniqueRefs, hydratedCache)
+      : Promise.resolve<ReplyDocumentSummary[]>([]);
+    const statusFields = {
+      job_id: job.id, status: job.status, task_state: this.taskState(job), room_id: job.roomId,
+      agent_actor_id: job.agentActorId, agent_name: job.agentName, run_id: job.runId, run_status: job.runStatus,
+      ...(job.runQueued !== undefined ? { run_queued: job.runQueued } : {}),
+      ...(job.runVisibilityKind !== undefined ? { run_visibility_kind: job.runVisibilityKind } : {}),
+      ...(job.runQueueAhead !== undefined ? { run_queue_ahead: job.runQueueAhead } : {}),
+      ...(job.runVisibilityTitle !== undefined ? { run_visibility_title: job.runVisibilityTitle } : {}),
+      replied: job.replied, stop_reason: job.stopReason,
+    };
+    const newReplies = replies.filter(r => (job.replySequences.get(r.message_id) ?? 0) > lower);
+    const documents = await documentsPromise;
 
     const needsManualRead = documents.some(
       (doc) =>
@@ -873,34 +1008,12 @@ export class JobManager {
     );
 
     return {
-      job_id: job.id,
-      status: job.status,
-      task_state: this.taskState(job),
-      new_replies: replies.filter(r => (job.replySequences.get(r.message_id) ?? 0) > (afterCursor ?? 0)),
-      new_reply_count: replies.filter(r => (job.replySequences.get(r.message_id) ?? 0) > (afterCursor ?? 0)).length,
-      reply_changed: replies.some(r => (job.replySequences.get(r.message_id) ?? 0) > (afterCursor ?? 0)),
-      status_changed: (job.statusSeq ?? 0) > (afterCursor ?? 0),
-      stage_changed: (job.stageSeq ?? 0) > (afterCursor ?? 0),
-      progress_changed: (job.stageSeq ?? 0) > (afterCursor ?? 0),
-      next_cursor: snapshotCursor,
-      has_more: this.eventHasMore.get(job.id) ?? false,
-      room_id: job.roomId,
-      cursor_seq: snapshotCursor,
-      agent_actor_id: job.agentActorId,
-      agent_name: job.agentName,
-      run_id: job.runId,
-      run_status: job.runStatus,
-      ...(job.runQueued !== undefined ? { run_queued: job.runQueued } : {}),
-      ...(job.runVisibilityKind !== undefined ? { run_visibility_kind: job.runVisibilityKind } : {}),
-      ...(job.runQueueAhead !== undefined ? { run_queue_ahead: job.runQueueAhead } : {}),
-      ...(job.runVisibilityTitle !== undefined ? { run_visibility_title: job.runVisibilityTitle } : {}),
-      replied: job.replied,
-      stop_reason: job.stopReason,
+      ...statusFields, ...flags, progress, input_receipts,
+      response_mode: incrementalOnly ? "incremental" : "full",
+      new_replies: newReplies, new_reply_count: newReplies.length,
+      next_cursor: snapshotCursor, cursor_seq: snapshotCursor, has_more: hasMore,
       reply_text: replies.map((r) => r.text).join("\n\n"),
-      replies,
-      documents,
-      pending_cards: this.collectPendingCards(job),
-      auto_approvals: [...job.autoApprovals],
+      replies, documents, pending_cards: pendingCards, auto_approvals: autoApprovals,
       ...(needsManualRead
         ? {
             hint: "Some documents are truncated, skipped, or binary. Call linger_read_document(document_id, ...) to paginate text or save binary files locally.",

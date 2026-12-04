@@ -17,6 +17,7 @@ interface StoredMessage {
   segments: Array<Record<string, unknown>>;
   attachments: unknown[];
   card?: Record<string, unknown>;
+  reply_to_message_id?: string;
   created_at: string;
 }
 
@@ -85,6 +86,8 @@ class MockTeamHubServer {
     extras?: {
       segments?: Array<Record<string, unknown>>;
       attachments?: Array<Record<string, unknown>>;
+      replyTo?: string;
+      authorId?: string;
     }
   ): StoredMessage {
     const id = `msg_${++this.seq}`;
@@ -93,7 +96,8 @@ class MockTeamHubServer {
       id,
       tenant_id: "tenant_1",
       room_id: roomId,
-      author: { id: "agent_opu", tenant_id: "tenant_1", kind: "agent", display_name: "opu" },
+      author: { id: extras?.authorId ?? "agent_opu", tenant_id: "tenant_1", kind: "agent", display_name: "opu" },
+      ...(extras?.replyTo ? {reply_to_message_id: extras.replyTo} : {}),
       message_kind: "conversation",
       raw_message: text,
       segments,
@@ -867,8 +871,9 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async t => {
     assert.ok(summary.last_activity_at);
     assert.ok(["run_status", "worker_message"].includes(summary.activity_source as string));
     assert.ok(summary.last_worker_report);
-    assert.equal(summary.current_stage, "Inspect evidence");
-    assert.equal(summary.stage_source, "plan.updated");
+    assert.equal(summary.current_stage, null);
+    assert.equal(summary.last_observed_stage, "Inspect evidence");
+    assert.equal(summary.last_observed_stage_source, "plan.updated");
     assert.equal(delta.stage_changed, true);
     const activityAt = summary.last_activity_at;
     await client.callTool({name:"linger_get_reply",arguments:{job_id:asyncStart.job_id,wait_seconds:0}});
@@ -1167,10 +1172,48 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async t => {
     assert.equal(replyOnly.reply_changed,true);
     assert.equal(replyOnly.status_changed,false);
     assert.equal(replyOnly.stage_changed,false);
+
+    const invalidDelta = await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,incremental_only:true}});
+    assert.equal(parseToolJson(invalidDelta as never).error, "CURSOR_REQUIRED");
+    const receipt = async () => {
+      const summary = parseToolJson((await client.callTool({name:"linger_get_status",arguments:{job_id:held.job_id}})) as never);
+      return (summary.input_receipts as Array<Record<string, unknown>>).find(r => r.message_id === retry.message_id);
+    };
+    assert.equal((await receipt())?.delivery_status, "unknown");
+    mock.appendAgentMessage(roomId,"Different actor",undefined,{replyTo:retry.message_id as string,authorId:"another_agent"});
+    const wrong = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,after_cursor:replyOnly.next_cursor,incremental_only:true}})) as never);
+    assert.equal(wrong.changed,false);
+    assert.deepEqual(wrong.replies,[]);
+    assert.deepEqual(wrong.documents,[]);
+    assert.equal((await receipt())?.delivery_status,"unknown");
+
+    const pollAt = Date.now();
+    const waitForDelta = client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:4,after_cursor:wrong.next_cursor,incremental_only:true}});
+    await new Promise(resolve => setTimeout(resolve,100));
+    const ack = mock.appendAgentMessage(roomId,"Explicit Worker reply to input",undefined,{replyTo:retry.message_id as string});
+    const eventDelta = parseToolJson((await waitForDelta) as never);
+    assert.ok(Date.now()-pollAt < 3500,"incremental wait should wake on the reply");
+    assert.equal(eventDelta.response_mode,"incremental");
+    assert.equal(eventDelta.input_receipt_changed,true);
+    assert.equal(eventDelta.reply_changed,true);
+    assert.equal((eventDelta.replies as unknown[]).length,1);
+    assert.equal(eventDelta.reply_text,"Explicit Worker reply to input");
+    assert.equal((await receipt())?.worker_reply_id,ack.id);
+    assert.equal((await receipt())?.target_run,"unknown");
+    assert.equal((await receipt())?.execution_status,"unknown");
+
+    const noNew = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,after_cursor:eventDelta.next_cursor,incremental_only:true}})) as never);
+    assert.equal(noNew.changed,false);
+    assert.deepEqual(noNew.replies,[]);
+    assert.deepEqual(noNew.input_receipts,[]);
     mock.emitRunStatus(roomId,replyOnly.run_id as string,"completed",true);
-    const statusOnly = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,after_cursor:replyOnly.next_cursor}})) as never);
+    const statusOnly = parseToolJson((await client.callTool({name:"linger_get_reply",arguments:{job_id:held.job_id,wait_seconds:0,after_cursor:noNew.next_cursor,incremental_only:true}})) as never);
     assert.equal(statusOnly.status_changed,true);
     assert.equal(statusOnly.reply_changed,false);
+    const cachedCommit = parseToolJson((await client.callTool({name:"linger_send_input",arguments:{job_id:held.job_id,message:"timeout probe",idempotency_key:"timeout-key-123"}})) as never);
+    assert.equal(cachedCommit.reused,true);
+    assert.equal(cachedCommit.message_id,retry.message_id);
+    assert.equal(cachedCommit.delivery_status,"worker_replied");
 
   } finally {
     await client.close().catch(() => undefined);

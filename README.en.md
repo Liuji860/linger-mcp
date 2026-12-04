@@ -4,7 +4,7 @@
 
 **A stdio MCP server enabling Codex agents to orchestrate [Linger](https://github.com/simplexai-labs/linger) agents via TeamHub Public API with async job polling and tiered approval guardrails.**
 
-[![Version v0.2.0](https://img.shields.io/badge/Version-v0.2.0-0969DA?style=flat-square)](https://github.com/Liuji860/linger-mcp/releases/tag/v0.2.0)
+[![Version v0.2.1](https://img.shields.io/badge/Version-v0.2.1-0969DA?style=flat-square)](https://github.com/Liuji860/linger-mcp/releases/tag/v0.2.1)
 [![Linger Official](https://img.shields.io/badge/Linger-simplexai--labs%2Flinger-111315?style=flat-square&logo=github)](https://github.com/simplexai-labs/linger)
 ![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22.0.0-339933?style=flat-square&logo=node.js&logoColor=white)
 ![TypeScript 5.8](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
@@ -197,13 +197,17 @@ LINGER_APPROVAL_MODE = "tiered"
 | `linger_decide_card` | Validate policy constraints and call `POST /v0/decisions/{id}` with `expected_version` concurrency protection |
 | `linger_list_rooms` | List accessible Linger rooms |
 | `linger_read_room` | Read recent message context from a target room |
-| `linger_send_input` | Commit a follow-up room message for a running job; receipt and target Run remain unknown |
+| `linger_send_input` | Commit a follow-up input; check job status for an explicit Worker reply |
 | `linger_get_status` | Read cached task status and evidence-based activity without long polling |
 | `linger_cancel_job` | Cancel an in-progress Linger Agent Run |
 
 ---
 
-`linger_send_input` returns `dispatch_status=committed` and unknown delivery, execution, and target Run. The public API confirms message commit only: it may steer the current Run or queue a new Run; it does not confirm receipt or execution. Reuse the `idempotency_key` on retry. `linger_get_reply` accepts `after_cursor` for `new_replies` while retaining existing fields. Jobs and cursors are in-memory and do not survive MCP restart.
+`linger_send_input` reports `dispatch_status=committed` for room-message persistence only. If the intended Worker directly replies via `reply_to_message_id`, `linger_get_status.input_receipts` reports `delivery_status=worker_replied` with the reply ID. This does not identify the target Run or prove execution. Reuse the same `idempotency_key` when retrying an uncertain commit.
+
+Use `after_cursor` with `incremental_only=true` in `linger_get_reply` to wake on reply, status, stage or receipt changes and return only new replies and their documents. No change yields `changed=false`; pass `next_cursor` on the next call. Omit `incremental_only` for the legacy full response. Pending approvals, cancellation and terminal states still return promptly.
+
+`linger_get_status` reads cached state only. The summary distinguishes queued, awaiting decision and terminal states; current stage comes from runtime events and is separate from the last observed stage. Jobs, receipts and cursors do not survive an MCP restart.
 
 ## Environment Variables
 
