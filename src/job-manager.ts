@@ -9,6 +9,7 @@ import {
   readDocument,
 } from "./documents.js";
 import type {
+  ActivityEvidenceStatus,
   ApprovalEvaluation,
   DecisionAnswerAction,
   DecisionApprovalScope,
@@ -19,15 +20,21 @@ import type {
   Message,
   MessageAttachment,
   MessageSegment,
+  PaginationEvidenceState,
   PendingCardInfo,
+  ProgressChannels,
   ReplyDocumentRef,
   ReplyDocumentSummary,
   ReplyHtmlFragment,
   RoomEventEnvelope,
   RoomMode,
   RoomRunStatus,
+  StageEvidenceStatus,
   TenantAgent,
   TenantAgentAvailabilitySnapshot,
+  WorkerReportedBudget,
+  WorkerReportedPhase,
+  WorkerReportedProgress,
 } from "./types.js";
 
 const MAX_TERMINAL_JOBS = 100;
@@ -96,6 +103,9 @@ export interface JobResultSnapshot {
   stage_changed: boolean;
   next_cursor: number;
   has_more: boolean;
+  cursor_truncated: boolean | "unknown";
+  events_drained_complete: boolean | "unknown";
+  pagination_state: PaginationEvidenceState;
   room_id: string;
   cursor_seq: number;
   agent_actor_id: string;
@@ -123,6 +133,17 @@ export class JobManager {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly sendKeys = new Map<string, string>();
   private readonly eventHasMore = new Map<string, boolean>();
+  private readonly drainAttemptSeq = new Map<string, number>();
+  private readonly drainOutcomes = new Map<string, {
+    attemptSeq: number;
+    ok: boolean;
+    at: string;
+    hasMore?: boolean;
+    lastSuccessAt?: string;
+    lastSuccessHasMore?: boolean;
+    lastSuccessCursor?: number;
+    error?: string;
+  }>();
   private readonly jobLocks = new Map<string, Promise<unknown>>();
   private readonly activeAgentRoomKeys = new Set<string>();
   private inFlightStarts = 0;
@@ -466,12 +487,209 @@ export class JobManager {
     if (at && Number.isFinite(Date.parse(at)) && (!job.lastActivityAt || Date.parse(at) >= Date.parse(job.lastActivityAt))) { job.lastActivityAt = at; job.activitySource = source; }
   }
 
+  private paginationEvidence(jobId: string): {
+    has_more: boolean;
+    cursor_truncated: boolean | "unknown";
+    events_drained_complete: boolean | "unknown";
+    pagination_state: PaginationEvidenceState;
+    latest_drain_status: "succeeded" | "failed" | "unobserved";
+    latest_drain_at: string | null;
+    latest_drain_error: string | null;
+    last_successful_drain_at: string | null;
+    last_successful_drain_has_more: boolean | null;
+    last_successful_drain_cursor: number | null;
+  } {
+    const outcome = this.drainOutcomes.get(jobId);
+    if (!outcome) {
+      return {
+        has_more: false,
+        cursor_truncated: "unknown",
+        events_drained_complete: "unknown",
+        pagination_state: "unobserved",
+        latest_drain_status: "unobserved",
+        latest_drain_at: null,
+        latest_drain_error: null,
+        last_successful_drain_at: null,
+        last_successful_drain_has_more: null,
+        last_successful_drain_cursor: null,
+      };
+    }
+    if (!outcome.ok) {
+      return {
+        has_more: false,
+        cursor_truncated: "unknown",
+        events_drained_complete: "unknown",
+        pagination_state: "unknown_latest_failed",
+        latest_drain_status: "failed",
+        latest_drain_at: outcome.at,
+        latest_drain_error: outcome.error ?? "unknown error",
+        last_successful_drain_at: outcome.lastSuccessAt ?? null,
+        last_successful_drain_has_more: outcome.lastSuccessHasMore ?? null,
+        last_successful_drain_cursor: outcome.lastSuccessCursor ?? null,
+      };
+    }
+    const hm = Boolean(outcome.hasMore);
+    return {
+      has_more: hm,
+      cursor_truncated: hm,
+      events_drained_complete: !hm,
+      pagination_state: hm ? "truncated" : "drained",
+      latest_drain_status: "succeeded",
+      latest_drain_at: outcome.at,
+      latest_drain_error: null,
+      last_successful_drain_at: outcome.lastSuccessAt ?? outcome.at,
+      last_successful_drain_has_more: outcome.lastSuccessHasMore ?? hm,
+      last_successful_drain_cursor: outcome.lastSuccessCursor ?? null,
+    };
+  }
+
+  private extractWorkerReportedProgress(job: JobRecord): WorkerReportedProgress {
+    let phase: WorkerReportedPhase | "unknown" = "unknown";
+    let budget: WorkerReportedBudget | "unknown" = "unknown";
+    const phaseRe = /(?:^|[\n\r;；,，\s])(?:阶段|Phase|phase)\s*[:：=]\s*([^\n\r;；。]{1,80})/i;
+    const budgetRe = /(?:预算|budget|实际(?:全波)?启动|solver[_\s]?starts?)\s*[:：=]?\s*(\d{1,3})\s*\/\s*(\d{1,3})/i;
+
+    for (let i = job.replies.length - 1; i >= 0; i--) {
+      const msg = job.replies[i];
+      if (!msg) continue;
+      const raw = msg.raw_message ?? "";
+      if (!raw) continue;
+      if (phase === "unknown") {
+        const pm = raw.match(phaseRe);
+        if (pm && pm[1]) {
+          const val = pm[1].trim();
+          if (val) {
+            phase = {
+              value: val,
+              source_message_id: msg.id,
+              reported_at: msg.created_at,
+              evidence_source: "worker_message_text",
+              verified_by_solver: false,
+            };
+          }
+        }
+      }
+      if (budget === "unknown") {
+        const bm = raw.match(budgetRe);
+        if (bm) {
+          const used = Number(bm[1]);
+          const limit = Number(bm[2]);
+          if (Number.isInteger(used) && Number.isInteger(limit) && limit > 0) {
+            budget = {
+              used,
+              limit,
+              raw: `${used}/${limit}`,
+              source_message_id: msg.id,
+              reported_at: msg.created_at,
+              evidence_source: "worker_message_text",
+              verified_by_solver: false,
+            };
+          }
+        }
+      }
+      if (phase !== "unknown" && budget !== "unknown") break;
+    }
+
+    return {
+      phase,
+      budget,
+      note: "Extracted only from explicit Worker Room messages; not verified against local CST Model.log or budget_ledger.json.",
+    };
+  }
+
+  private buildProgressChannels(
+    job: JobRecord,
+    stageEvidenceStatus: StageEvidenceStatus,
+    stageActive: boolean,
+    workerReported: WorkerReportedProgress
+  ): ProgressChannels {
+    const receipts = [...(job.inputReceipts?.values() ?? [])];
+    const committedCount = receipts.length;
+    const workerRepliedCount = receipts.filter((r) => r.delivery_status === "worker_replied").length;
+    const unconfirmedCount = committedCount - workerRepliedCount;
+    const followupStatus: ProgressChannels["delivered"]["followup_inputs"]["status"] =
+      committedCount === 0
+        ? "none"
+        : unconfirmedCount === 0
+          ? "all_worker_replied"
+          : workerRepliedCount > 0
+            ? "partial_worker_replied"
+            : "committed_unconfirmed";
+    const deliveredStatus: ProgressChannels["delivered"]["status"] =
+      committedCount === 0
+        ? (job.replies.length > 0 ? "initial_worker_replied" : "none")
+        : unconfirmedCount === 0
+          ? "all_followups_worker_replied"
+          : workerRepliedCount > 0
+            ? "partial_followups_worker_replied"
+            : "followup_committed_unconfirmed";
+    const last = job.replies.at(-1);
+    return {
+      delivered: {
+        status: deliveredStatus,
+        committed_count: committedCount,
+        worker_replied_count: workerRepliedCount,
+        unconfirmed_count: unconfirmedCount,
+        initial_task: {
+          status: job.replies.length > 0 ? "worker_replied" : "unconfirmed",
+          reply_count: job.replies.length,
+        },
+        followup_inputs: {
+          status: followupStatus,
+          committed_count: committedCount,
+          worker_replied_count: workerRepliedCount,
+          unconfirmed_count: unconfirmedCount,
+          receipts: receipts.map((r) => ({
+            message_id: r.message_id,
+            dispatch_status: r.dispatch_status,
+            delivery_status: r.delivery_status,
+            worker_reply_id: r.worker_reply_id ?? null,
+            worker_reply_at: r.worker_reply_at ?? null,
+          })),
+        },
+      },
+      worker_reported: {
+        status: job.replies.length > 0 ? "reported" : "unknown",
+        phase: workerReported.phase,
+        budget: workerReported.budget,
+        last_report_at: last?.created_at ?? null,
+        last_report_message_id: last?.id ?? null,
+      },
+      agent_presentation: {
+        stage_evidence_status: stageEvidenceStatus,
+        current_stage: stageActive ? job.currentStage ?? null : null,
+        last_observed_stage: job.currentStage ?? null,
+        run_status: job.runStatus ?? null,
+        run_queued: job.runQueued ?? null,
+      },
+      real_solver_activity: {
+        status: "unknown",
+        reason: "Linger Room HTTP API does not expose local CST solver state, Model.log, or budget_ledger.json.",
+      },
+    };
+  }
+
   progressSummary(job: JobRecord) {
     const last = job.replies.at(-1);
     const text = last?.raw_message ?? null;
     const stageActive = job.status === "running" && job.runStatus === "active" && !job.runQueued;
+    const hasEvidencedActivity = Boolean(job.lastActivityAt && job.activitySource);
+    const hasObservedStage = Boolean(job.currentStage && job.stageSource);
+    const activityStatus: ActivityEvidenceStatus = hasEvidencedActivity ? "evidenced" : "unknown";
+    const stageEvidenceStatus: StageEvidenceStatus = (stageActive && hasObservedStage)
+      ? "evidenced"
+      : hasObservedStage
+        ? "historical_only"
+        : "unknown";
+    const pag = this.paginationEvidence(job.id);
+    const workerReported = this.extractWorkerReportedProgress(job);
+    const progressChannels = this.buildProgressChannels(job, stageEvidenceStatus, stageActive, workerReported);
     return {
       task_state: this.taskState(job),
+      activity_status: activityStatus,
+      activity_scope: "historical_observed_only" as const,
+      activity_evidence_note: "Reflects historical observed room/run events only; does not imply solver is currently advancing.",
+      stage_evidence_status: stageEvidenceStatus,
       last_activity_at: job.lastActivityAt ?? null,
       activity_source: job.activitySource ?? null,
       current_stage: stageActive ? job.currentStage ?? null : null,
@@ -484,16 +702,37 @@ export class JobManager {
       report_truncated: (text?.length ?? 0) > MAX_REPORT_CHARS,
       report_at: last?.created_at ?? null,
       pending_decision_count: this.collectPendingCards(job).length,
+      cursor_truncated: pag.cursor_truncated,
+      events_drained_complete: pag.events_drained_complete,
+      pagination_state: pag.pagination_state,
+      latest_drain_status: pag.latest_drain_status,
+      latest_drain_at: pag.latest_drain_at,
+      latest_drain_error: pag.latest_drain_error,
+      last_successful_drain_at: pag.last_successful_drain_at,
+      last_successful_drain_has_more: pag.last_successful_drain_has_more,
+      last_successful_drain_cursor: pag.last_successful_drain_cursor,
+      worker_reported_progress: workerReported,
+      progress_channels: progressChannels,
+      cst_execution_observability: {
+        current_plan: "unknown" as const,
+        budget_count: "unknown" as const,
+        solver_stage: "unknown" as const,
+        solver_log_updates: "unknown" as const,
+        reason: "Linger Room HTTP API exposes room messages/events/run presentation only; local CST plan, budget_ledger, solver stage, and Model.log updates are not observable via Linger MCP.",
+      },
     };
   }
 
   getStatus(jobId: string): Record<string, unknown> {
     const job = this.jobs.get(jobId);
     if (!job) throw new LingerApiError(404, "JOB_NOT_FOUND", "Unknown job_id");
+    const pag = this.paginationEvidence(job.id);
     return {
       job_id: job.id, status: job.status, room_id: job.roomId, run_id: job.runId ?? null,
       run_status: job.runStatus ?? null, run_queued: job.runQueued ?? null, ...this.progressSummary(job),
-      latest_cursor: job.cursorSeq, input_receipts: this.receipts(job),
+      latest_cursor: job.cursorSeq,
+      has_more: pag.has_more,
+      input_receipts: this.receipts(job),
     };
   }
 
@@ -530,7 +769,8 @@ export class JobManager {
     const job = this.jobs.get(jobId);
     if (!job) throw new LingerApiError(404, "JOB_NOT_FOUND", "Unknown job_id");
     if (!message.trim()) throw new LingerApiError(400, "INVALID_INPUT", "Message must not be blank");
-    const idempotencyKey = key ?? `mcp-${randomUUID()}`;
+    if (key !== undefined && !key.trim()) throw new LingerApiError(400, "INVALID_INPUT", "idempotency_key must not be blank");
+    const idempotencyKey = key?.trim() ?? `mcp-${randomUUID()}`;
     const scoped = `${job.roomId}:${idempotencyKey}`;
     const signature = createHash("sha256").update(JSON.stringify([job.id, message])).digest("hex");
     const existing = this.sendKeys.get(scoped);
@@ -538,7 +778,13 @@ export class JobManager {
       throw new LingerApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used for different input or job");
     }
     const cached = this.receipts(job).find(r => r.idempotency_key === idempotencyKey);
-    if (cached && existing === signature) return {...cached, reused: true};
+    if (cached && existing === signature) {
+      return {
+        ...cached,
+        reused: true,
+        hint: "Commit is room persistence only. Worker reply linkage confirms a direct reply, not runtime delivery to a specific Run or execution.",
+      };
+    }
     if (job.status !== "running") throw new LingerApiError(409, "JOB_NOT_RUNNING", "Job is not running");
     if (!this.sendKeys.has(scoped) && this.sendKeys.size >= MAX_INPUT_KEYS) {
       this.sendKeys.delete(this.sendKeys.keys().next().value!);
@@ -563,7 +809,10 @@ export class JobManager {
       receipt = {
         job_id: job.id, message_id: sent.id, room_id: job.roomId, idempotency_key: idempotencyKey,
         dispatch_status: "committed", delivery_status: "unknown", execution_status: "unknown",
-        target_run: "unknown", committed_at: sent.created_at,
+        target_run: "unknown",
+        pause_confirmation_status: "unknown",
+        pause_confirmation_reason: "TeamHub Public API does not expose message-to-process pause confirmation",
+        committed_at: sent.created_at,
       };
       receipts.set(sent.id, receipt);
       if (receipts.size > MAX_INPUT_RECEIPTS) receipts.delete(receipts.keys().next().value!);
@@ -575,39 +824,75 @@ export class JobManager {
   }
 
   private async drainRoomEvents(job: JobRecord): Promise<void> {
-    for (let pageCount = 0; pageCount < 500; pageCount++) {
-      const cursor = await this.withJobLock(job.id, async () => job.cursorSeq);
-      const page = await this.client.listRoomEvents(job.roomId, cursor, 200);
-      const resolved = new Map<string, Message | null>();
-      const presentations = new Map<string, Array<{event_ordinal:number|string; event:Record<string, unknown>}>>();
-      for (const event of page.items) {
-        if (event.payload.kind === "agent_run.status_changed" && "run" in event.payload) {
-          const run = event.payload.run as RoomRunStatus;
-          if (run.agent.id === job.agentActorId && !presentations.has(run.run_id)) {
-            presentations.set(run.run_id, await this.fetchPresentation(
-              job.roomId, run.run_id, job.presentationRunId === run.run_id ? job.presentationOrdinal ?? 0 : 0
-            ));
+    const attemptSeq = await this.withJobLock(job.id, async () => {
+      const next = (this.drainAttemptSeq.get(job.id) ?? 0) + 1;
+      this.drainAttemptSeq.set(job.id, next);
+      return next;
+    });
+    try {
+      for (let pageCount = 0; pageCount < 500; pageCount++) {
+        const cursor = await this.withJobLock(job.id, async () => job.cursorSeq);
+        const page = await this.client.listRoomEvents(job.roomId, cursor, 200);
+        const resolved = new Map<string, Message | null>();
+        const presentations = new Map<string, Array<{event_ordinal:number|string; event:Record<string, unknown>}>>();
+        for (const event of page.items) {
+          if (event.payload.kind === "agent_run.status_changed" && "run" in event.payload) {
+            const run = event.payload.run as RoomRunStatus;
+            if (run.agent.id === job.agentActorId && !presentations.has(run.run_id)) {
+              presentations.set(run.run_id, await this.fetchPresentation(
+                job.roomId, run.run_id, job.presentationRunId === run.run_id ? job.presentationOrdinal ?? 0 : 0
+              ));
+            }
+          }
+          if (event.payload.kind === "card.changed" && typeof event.payload.message_id === "string") {
+            const id = event.payload.message_id;
+            try { resolved.set(id, await this.client.getMessage(job.roomId, id)); }
+            catch (err) { if (err instanceof LingerApiError && err.status === 404) resolved.set(id, null); else throw err; }
           }
         }
-        if (event.payload.kind === "card.changed" && typeof event.payload.message_id === "string") {
-          const id = event.payload.message_id;
-          try { resolved.set(id, await this.client.getMessage(job.roomId, id)); }
-          catch (err) { if (err instanceof LingerApiError && err.status === 404) resolved.set(id, null); else throw err; }
-        }
+        const advanced = await this.withJobLock(job.id, async () => {
+          if (this.jobs.get(job.id) !== job) return false;
+          const before = job.cursorSeq;
+          for (const event of [...page.items].sort((a,b) => a.room_seq - b.room_seq)) {
+            if (event.room_seq <= job.cursorSeq) continue;
+            const run = event.payload.kind === "agent_run.status_changed" ? event.payload.run as RoomRunStatus : undefined;
+            this.applyRoomEvent(job, event, resolved, run ? presentations.get(run.run_id) ?? [] : []);
+            job.cursorSeq = event.room_seq;
+          }
+          const now = new Date().toISOString();
+          if (job.cursorSeq >= cursor) this.eventHasMore.set(job.id, page.has_more);
+          const prev = this.drainOutcomes.get(job.id);
+          if (!prev || attemptSeq >= prev.attemptSeq) {
+            this.drainOutcomes.set(job.id, {
+              attemptSeq,
+              ok: true,
+              at: now,
+              hasMore: page.has_more,
+              lastSuccessAt: now,
+              lastSuccessHasMore: page.has_more,
+              lastSuccessCursor: job.cursorSeq,
+            });
+          }
+          return job.cursorSeq > before;
+        });
+        if (!page.has_more || !advanced) break;
       }
-      const advanced = await this.withJobLock(job.id, async () => {
-        if (this.jobs.get(job.id) !== job) return false;
-        const before = job.cursorSeq;
-        for (const event of [...page.items].sort((a,b) => a.room_seq - b.room_seq)) {
-          if (event.room_seq <= job.cursorSeq) continue;
-          const run = event.payload.kind === "agent_run.status_changed" ? event.payload.run as RoomRunStatus : undefined;
-          this.applyRoomEvent(job, event, resolved, run ? presentations.get(run.run_id) ?? [] : []);
-          job.cursorSeq = event.room_seq;
+    } catch (err) {
+      await this.withJobLock(job.id, async () => {
+        const prev = this.drainOutcomes.get(job.id);
+        if (!prev || attemptSeq >= prev.attemptSeq) {
+          this.drainOutcomes.set(job.id, {
+            attemptSeq,
+            ok: false,
+            at: new Date().toISOString(),
+            lastSuccessAt: prev?.lastSuccessAt,
+            lastSuccessHasMore: prev?.lastSuccessHasMore,
+            lastSuccessCursor: prev?.lastSuccessCursor,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
-        if (job.cursorSeq >= cursor) this.eventHasMore.set(job.id, page.has_more);
-        return job.cursorSeq > before;
       });
-      if (!page.has_more || !advanced) break;
+      throw err;
     }
   }
 
@@ -664,7 +949,8 @@ export class JobManager {
       }
       this.recordActivity(job, run.updated_at || event.occurred_at, "run_status");
       if (job.runStatus !== run.status || job.runId !== run.run_id ||
-          job.runQueued !== run.queued || job.runQueueAhead !== run.queue_ahead) job.statusSeq = event.room_seq;
+          Boolean(job.runQueued) !== Boolean(run.queued) ||
+          (job.runQueueAhead ?? null) !== (run.queue_ahead ?? null)) job.statusSeq = event.room_seq;
       job.runEventSeq = event.room_seq;
       this.applyPresentation(job, run.run_id, event.room_seq, run.updated_at || event.occurred_at, presentation.filter(item => Number(item.event_ordinal) <= Number(run.event_ordinal)));
       job.runId = run.run_id;
@@ -693,7 +979,6 @@ export class JobManager {
 
   private applyPresentation(job: JobRecord, runId: string, seq: number, at: string, items: Array<{event_ordinal:number|string; event:Record<string, unknown>}>): void {
     if (job.presentationRunId !== runId) {
-      if (job.currentStage) job.stageSeq = seq;
       job.presentationRunId = runId;
       job.presentationOrdinal = 0;
       job.currentStage = job.stageSource = job.stageAt = job.stageActivityId = undefined;
@@ -710,7 +995,7 @@ export class JobManager {
       else if (event.type === "activity.finished" && typeof event.activity_id === "string" && event.activity_id === job.stageActivityId) { job.currentStage = undefined; job.stageSource = undefined; job.stageActivityId = undefined; job.stageAt = at; job.stageSeq = seq; }
       if (stage) {
         const activityId = typeof event.activity_id === "string" ? event.activity_id : undefined;
-        if (stage !== job.currentStage || String(event.type) !== job.stageSource || activityId !== job.stageActivityId) {
+        if (stage !== job.currentStage || activityId !== job.stageActivityId) {
           job.currentStage = stage; job.stageSource = String(event.type);
           job.stageActivityId = activityId; job.stageAt = at; job.stageSeq = seq;
         }
@@ -964,7 +1249,8 @@ export class JobManager {
     const input_receipts = incrementalOnly && !flags.input_receipt_changed ? [] : this.receipts(job);
     const pendingCards = this.collectPendingCards(job);
     const autoApprovals = [...job.autoApprovals];
-    const hasMore = this.eventHasMore.get(job.id) ?? false;
+    const pag = this.paginationEvidence(job.id);
+    const hasMore = pag.has_more;
     const selected = incrementalOnly
       ? job.replies.filter(msg => (job.replySequences.get(msg.id) ?? 0) > lower)
       : job.replies;
@@ -1012,6 +1298,8 @@ export class JobManager {
       response_mode: incrementalOnly ? "incremental" : "full",
       new_replies: newReplies, new_reply_count: newReplies.length,
       next_cursor: snapshotCursor, cursor_seq: snapshotCursor, has_more: hasMore,
+      cursor_truncated: pag.cursor_truncated, events_drained_complete: pag.events_drained_complete,
+      pagination_state: pag.pagination_state,
       reply_text: replies.map((r) => r.text).join("\n\n"),
       replies, documents, pending_cards: pendingCards, auto_approvals: autoApprovals,
       ...(needsManualRead

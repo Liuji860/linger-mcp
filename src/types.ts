@@ -524,6 +524,82 @@ export interface AutoApprovalAuditEntry {
 }
 
 export type JobStatus = "running" | "completed" | "aborted" | "pending_approval";
+export type ActivityEvidenceStatus = "evidenced" | "unknown";
+export type StageEvidenceStatus = "evidenced" | "historical_only" | "unknown";
+export type PaginationEvidenceState = "drained" | "truncated" | "unobserved" | "unknown_latest_failed";
+
+export interface WorkerReportedPhase {
+  value: string;
+  source_message_id: string;
+  reported_at: string;
+  evidence_source: "worker_message_text";
+  verified_by_solver: false;
+}
+
+export interface WorkerReportedBudget {
+  used: number;
+  limit: number;
+  raw: string;
+  source_message_id: string;
+  reported_at: string;
+  evidence_source: "worker_message_text";
+  verified_by_solver: false;
+}
+
+export interface WorkerReportedProgress {
+  phase: WorkerReportedPhase | "unknown";
+  budget: WorkerReportedBudget | "unknown";
+  note: string;
+}
+
+export interface ProgressChannels {
+  delivered: {
+    status:
+      | "none"
+      | "initial_worker_replied"
+      | "all_followups_worker_replied"
+      | "partial_followups_worker_replied"
+      | "followup_committed_unconfirmed";
+    committed_count: number;
+    worker_replied_count: number;
+    unconfirmed_count: number;
+    initial_task: {
+      status: "worker_replied" | "unconfirmed";
+      reply_count: number;
+    };
+    followup_inputs: {
+      status: "none" | "all_worker_replied" | "partial_worker_replied" | "committed_unconfirmed";
+      committed_count: number;
+      worker_replied_count: number;
+      unconfirmed_count: number;
+      receipts: Array<{
+        message_id: string;
+        dispatch_status: "committed";
+        delivery_status: "unknown" | "worker_replied";
+        worker_reply_id: string | null;
+        worker_reply_at: string | null;
+      }>;
+    };
+  };
+  worker_reported: {
+    status: "reported" | "unknown";
+    phase: WorkerReportedPhase | "unknown";
+    budget: WorkerReportedBudget | "unknown";
+    last_report_at: string | null;
+    last_report_message_id: string | null;
+  };
+  agent_presentation: {
+    stage_evidence_status: StageEvidenceStatus;
+    current_stage: string | null;
+    last_observed_stage: string | null;
+    run_status: RoomRunState | null;
+    run_queued: boolean | null;
+  };
+  real_solver_activity: {
+    status: "unknown";
+    reason: string;
+  };
+}
 
 export interface InputReceipt {
   job_id: string;
@@ -534,6 +610,8 @@ export interface InputReceipt {
   delivery_status: "unknown" | "worker_replied";
   execution_status: "unknown";
   target_run: "unknown";
+  pause_confirmation_status: "unknown";
+  pause_confirmation_reason: string;
   committed_at: string;
   worker_reply_id?: string;
   worker_reply_at?: string;

@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { JobManager } from "../src/job-manager.js";
 
 interface StoredMessage {
   id: string;
@@ -1220,4 +1221,500 @@ test("Stdio MCP Server E2E flows with opu tiered approval policy", async t => {
     await mock.stop();
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("JobManager avoids false progress_changed/status_changed wakes and enforces sendInput key/receipt boundaries", async () => {
+  let seq = 1;
+  let presOrdinal = 0;
+  const events: Array<Record<string, unknown>> = [];
+  const presItems: Array<{ event_ordinal: number; event: Record<string, unknown> }> = [];
+  const fakeClient = {
+    getRoom: async () => ({ id: "r1", kind: "direct" }),
+    sendMessage: async (roomId: string, _segments: unknown, idempotencyKey?: string) => ({
+      id: `m-${idempotencyKey}`,
+      room_id: roomId,
+      created_at: new Date().toISOString(),
+    }),
+    listRoomEvents: async (_roomId: string, afterSeq: number) => ({
+      items: events.filter((e) => (e.room_seq as number) > afterSeq),
+      has_more: false,
+    }),
+    listPresentationEvents: async (_roomId: string, _runId: string, afterOrdinal: number) => ({
+      items: presItems.filter((p) => p.event_ordinal > afterOrdinal),
+      has_more: false,
+    }),
+  } as never;
+
+  const jobs = new JobManager(fakeClient, {
+    defaultWaitSeconds: 1,
+    pollIntervalMs: 25,
+    inlineDocumentMaxChars: 1000,
+    approvalPolicy: { mode: "manual" },
+  } as never);
+
+  // Seed a running job cleanly via internal jobs map
+  const job = {
+    id: "job-reg-1",
+    roomId: "r1",
+    agentActorId: "agent-1",
+    agentName: "worker",
+    triggerMessageId: "trig-1",
+    seenTrigger: true,
+    status: "running",
+    cursorSeq: 1,
+    replies: [],
+    replyMessageIds: new Set<string>(),
+    replySequences: new Map<string, number>(),
+    cardsByMessageId: new Map(),
+    processedCardVersions: new Map(),
+    autoApprovals: [],
+    replied: false,
+    runStatus: "active",
+    runId: "run-1",
+    runQueued: undefined,
+    runQueueAhead: undefined,
+  };
+  (jobs as unknown as { jobs: Map<string, unknown> }).jobs.set(job.id, job);
+
+  // 1) Blank idempotency_key must be rejected
+  await assert.rejects(
+    () => jobs.sendInput(job.id, "hello", "   "),
+    (err: { code?: string }) => err.code === "INVALID_INPUT"
+  );
+
+  // 2) Initial sendInput commits and preserves unknown delivery/execution/target_run; reused retry retains hint
+  const first = await jobs.sendInput(job.id, "hello", "k-1");
+  assert.equal(first.dispatch_status, "committed");
+  assert.equal(first.delivery_status, "unknown");
+  assert.equal(first.execution_status, "unknown");
+  assert.equal(first.target_run, "unknown");
+  assert.equal(first.pause_confirmation_status, "unknown");
+  const reused = await jobs.sendInput(job.id, "hello", "k-1");
+  assert.equal(reused.reused, true);
+  assert.equal(reused.dispatch_status, "committed");
+  assert.equal(typeof reused.hint, "string");
+
+  // 3) Duplicate status with queued=false / queue_ahead=null vs initial undefined must NOT trigger status_changed
+  seq = 2;
+  events.push({
+    room_seq: seq,
+    occurred_at: new Date().toISOString(),
+    payload: {
+      kind: "agent_run.status_changed",
+      run: {
+        run_id: "run-1",
+        status: "active",
+        queued: false,
+        queue_ahead: null,
+        replied: false,
+        event_ordinal: presOrdinal,
+        updated_at: new Date().toISOString(),
+        agent: { id: "agent-1" },
+      },
+    },
+  });
+  const noFalseStatus = await jobs.waitForJob(job.id, 0, false, 1, true);
+  assert.equal(noFalseStatus.status_changed, false);
+  assert.equal(noFalseStatus.changed, false);
+
+  // 4) activity.started followed by activity.updated with identical stage & activity_id must NOT trigger stage_changed
+  presOrdinal = 1;
+  presItems.push({
+    event_ordinal: presOrdinal,
+    event: { type: "activity.started", title: "Running CST", activity_id: "act-1" },
+  });
+  seq = 3;
+  events.push({
+    room_seq: seq,
+    occurred_at: new Date().toISOString(),
+    payload: {
+      kind: "agent_run.status_changed",
+      run: {
+        run_id: "run-1",
+        status: "active",
+        queued: false,
+        queue_ahead: null,
+        replied: false,
+        event_ordinal: presOrdinal,
+        updated_at: new Date().toISOString(),
+        agent: { id: "agent-1" },
+      },
+    },
+  });
+  const firstStage = await jobs.waitForJob(job.id, 0, false, 2, true);
+  assert.equal(firstStage.stage_changed, true);
+  assert.equal(firstStage.progress_changed, true);
+
+  presOrdinal = 2;
+  presItems.push({
+    event_ordinal: presOrdinal,
+    event: { type: "activity.updated", title: "Running CST", activity_id: "act-1" },
+  });
+  seq = 4;
+  events.push({
+    room_seq: seq,
+    occurred_at: new Date().toISOString(),
+    payload: {
+      kind: "agent_run.status_changed",
+      run: {
+        run_id: "run-1",
+        status: "active",
+        queued: false,
+        queue_ahead: null,
+        replied: false,
+        event_ordinal: presOrdinal,
+        updated_at: new Date().toISOString(),
+        agent: { id: "agent-1" },
+      },
+    },
+  });
+  const sameStage = await jobs.waitForJob(job.id, 0, false, 3, true);
+  assert.equal(sameStage.stage_changed, false);
+  assert.equal(sameStage.progress_changed, false);
+  assert.equal(sameStage.changed, false);
+
+  // 5) Evidenced active stage & drained pagination, plus historical_only when queued/completed, and unknown when unobserved/failed
+  assert.equal(sameStage.progress.activity_status, "evidenced");
+  assert.equal(sameStage.progress.activity_scope, "historical_observed_only");
+  assert.equal(sameStage.progress.stage_evidence_status, "evidenced");
+  assert.equal(sameStage.progress.cst_execution_observability.current_plan, "unknown");
+  assert.equal(sameStage.progress.cst_execution_observability.budget_count, "unknown");
+  assert.equal(sameStage.progress.cst_execution_observability.solver_stage, "unknown");
+  assert.equal(sameStage.progress.cst_execution_observability.solver_log_updates, "unknown");
+  assert.equal(sameStage.cursor_truncated, false);
+  assert.equal(sameStage.events_drained_complete, true);
+  assert.equal(sameStage.pagination_state, "drained");
+
+  // Queued & completed states must NOT claim current stage is evidenced when current_stage is null
+  const mutableJob = job as { runQueued?: boolean; status: string; runStatus?: string };
+  mutableJob.runQueued = true;
+  const queuedStatus = jobs.getStatus(job.id) as Record<string, unknown>;
+  assert.equal(queuedStatus.task_state, "queued");
+  assert.equal(queuedStatus.current_stage, null);
+  assert.equal(queuedStatus.stage_evidence_status, "historical_only");
+
+  mutableJob.runQueued = false;
+  mutableJob.status = "completed";
+  mutableJob.runStatus = "completed";
+  const completedStatus = jobs.getStatus(job.id) as Record<string, unknown>;
+  assert.equal(completedStatus.current_stage, null);
+  assert.equal(completedStatus.stage_evidence_status, "historical_only");
+
+  // Unread fresh job (before any drainRoomEvents) -> three-state pagination MUST be "unknown" / "unobserved", NOT true!
+  const makeTestJob = (id: string, roomId: string) => ({
+    id,
+    roomId,
+    agentActorId: "agent-1",
+    agentName: "worker",
+    triggerMessageId: `trig-${id}`,
+    seenTrigger: true,
+    status: "running",
+    cursorSeq: 1,
+    replies: [],
+    replyMessageIds: new Set<string>(),
+    replySequences: new Map<string, number>(),
+    cardsByMessageId: new Map<string, unknown>(),
+    processedCardVersions: new Map<string, string>(),
+    autoApprovals: [],
+    replied: false,
+  });
+
+  const unreadJobs = new JobManager(fakeClient, {
+    defaultWaitSeconds: 1,
+    pollIntervalMs: 25,
+    inlineDocumentMaxChars: 1000,
+    approvalPolicy: { mode: "manual" },
+  } as never);
+  const unreadJob = makeTestJob("job-unread-1", "r-unread");
+  (unreadJobs as unknown as { jobs: Map<string, unknown> }).jobs.set(unreadJob.id, unreadJob);
+  const unreadStatus = unreadJobs.getStatus(unreadJob.id) as Record<string, unknown>;
+  assert.equal(unreadStatus.activity_status, "unknown");
+  assert.equal(unreadStatus.stage_evidence_status, "unknown");
+  assert.equal(unreadStatus.has_more, false);
+  assert.equal(unreadStatus.cursor_truncated, "unknown");
+  assert.equal(unreadStatus.events_drained_complete, "unknown");
+  assert.equal(unreadStatus.pagination_state, "unobserved");
+
+  // Truncated pagination (has_more=true) -> cursor_truncated=true, events_drained_complete=false
+  const truncClient = {
+    getRoom: async () => ({ id: "r-trunc", kind: "direct" }),
+    listRoomEvents: async () => ({ items: [], has_more: true }),
+    listPresentationEvents: async () => ({ items: [], has_more: false }),
+    sendMessage: async () => ({ id: "msg-trunc-1", room_id: "r-trunc", created_at: new Date().toISOString() }),
+  } as never;
+  const truncJobs = new JobManager(truncClient, {
+    defaultWaitSeconds: 1,
+    pollIntervalMs: 25,
+    inlineDocumentMaxChars: 1000,
+    approvalPolicy: { mode: "manual" },
+  } as never);
+  const truncJob = makeTestJob("job-trunc-1", "r-trunc");
+  (truncJobs as unknown as { jobs: Map<string, unknown> }).jobs.set(truncJob.id, truncJob);
+  const truncSnap = await truncJobs.waitForJob(truncJob.id, 0);
+  assert.equal(truncSnap.has_more, true);
+  assert.equal(truncSnap.cursor_truncated, true);
+  assert.equal(truncSnap.events_drained_complete, false);
+  assert.equal(truncSnap.pagination_state, "truncated");
+
+  // Failed drainRoomEvents -> pagination remains "unknown" / "unobserved"
+  const failClient = {
+    getRoom: async () => ({ id: "r-fail", kind: "direct" }),
+    listRoomEvents: async () => { throw new Error("network error"); },
+    listPresentationEvents: async () => ({ items: [], has_more: false }),
+  } as never;
+  const failJobs = new JobManager(failClient, {
+    defaultWaitSeconds: 1,
+    pollIntervalMs: 25,
+    inlineDocumentMaxChars: 1000,
+    approvalPolicy: { mode: "manual" },
+  } as never);
+  const failJob = makeTestJob("job-fail-1", "r-fail");
+  (failJobs as unknown as { jobs: Map<string, unknown> }).jobs.set(failJob.id, failJob);
+  await assert.rejects(() => failJobs.waitForJob(failJob.id, 0), /network error/);
+  const failStatus = failJobs.getStatus(failJob.id) as Record<string, unknown>;
+  assert.equal(failStatus.cursor_truncated, "unknown");
+  assert.equal(failStatus.events_drained_complete, "unknown");
+  assert.equal(failStatus.pagination_state, "unknown_latest_failed");
+  assert.equal(failStatus.latest_drain_status, "failed");
+  assert.equal(failStatus.last_successful_drain_at, null);
+
+  // 6) Drained -> next failure, Truncated -> failure, Multi-page mid-failure, and Concurrent stale failure must NOT overwrite newer success
+  let seqMode: "drained" | "fail" | "trunc" | "multipage_fail" | "concurrent" = "drained";
+  let multiPageCalls = 0;
+  let concCalls = 0;
+  const seqClient = {
+    getRoom: async () => ({ id: "r-seq", kind: "direct" }),
+    listRoomEvents: async (_roomId: string, afterSeq: number) => {
+      if (seqMode === "drained") return { items: [{ room_seq: afterSeq + 1, occurred_at: new Date().toISOString(), payload: { kind: "noop" } }], has_more: false };
+      if (seqMode === "fail") throw new Error("fetch failed");
+      if (seqMode === "trunc") return { items: [], has_more: true };
+      if (seqMode === "multipage_fail") {
+        multiPageCalls++;
+        if (multiPageCalls === 1) return { items: [{ room_seq: afterSeq + 1, occurred_at: new Date().toISOString(), payload: { kind: "noop" } }], has_more: true };
+        throw new Error("page 2 failed");
+      }
+      concCalls++;
+      if (concCalls === 1) {
+        await new Promise((r) => setTimeout(r, 40));
+        throw new Error("stale concurrent error");
+      }
+      return { items: [{ room_seq: afterSeq + 1, occurred_at: new Date().toISOString(), payload: { kind: "noop" } }], has_more: false };
+    },
+    listPresentationEvents: async () => ({ items: [], has_more: false }),
+  } as never;
+  const seqJobs = new JobManager(seqClient, {
+    defaultWaitSeconds: 1,
+    pollIntervalMs: 25,
+    inlineDocumentMaxChars: 1000,
+    approvalPolicy: { mode: "manual" },
+  } as never);
+  const seqJob = makeTestJob("job-seq-1", "r-seq");
+  (seqJobs as unknown as { jobs: Map<string, unknown> }).jobs.set(seqJob.id, seqJob);
+
+  // Drained -> next failure
+  const drainedSnap = await seqJobs.waitForJob(seqJob.id, 0);
+  assert.equal(drainedSnap.events_drained_complete, true);
+  assert.equal(drainedSnap.pagination_state, "drained");
+  seqMode = "fail";
+  await assert.rejects(() => seqJobs.waitForJob(seqJob.id, 0), /fetch failed/);
+  const afterFail = seqJobs.getStatus(seqJob.id) as Record<string, unknown>;
+  assert.equal(afterFail.events_drained_complete, "unknown");
+  assert.equal(afterFail.cursor_truncated, "unknown");
+  assert.equal(afterFail.pagination_state, "unknown_latest_failed");
+  assert.equal(afterFail.last_successful_drain_has_more, false);
+  assert.ok(typeof afterFail.last_successful_drain_at === "string");
+
+  // Truncated -> next failure
+  seqMode = "trunc";
+  const truncSnap2 = await seqJobs.waitForJob(seqJob.id, 0);
+  assert.equal(truncSnap2.pagination_state, "truncated");
+  seqMode = "fail";
+  await assert.rejects(() => seqJobs.waitForJob(seqJob.id, 0), /fetch failed/);
+  const afterTruncFail = seqJobs.getStatus(seqJob.id) as Record<string, unknown>;
+  assert.equal(afterTruncFail.events_drained_complete, "unknown");
+  assert.equal(afterTruncFail.cursor_truncated, "unknown");
+  assert.equal(afterTruncFail.last_successful_drain_has_more, true);
+
+  // Multi-page mid-failure (page 1 succeeded with has_more=true, page 2 threw)
+  seqMode = "multipage_fail";
+  await assert.rejects(() => seqJobs.waitForJob(seqJob.id, 0), /page 2 failed/);
+  const afterMidFail = seqJobs.getStatus(seqJob.id) as Record<string, unknown>;
+  assert.equal(afterMidFail.events_drained_complete, "unknown");
+  assert.equal(afterMidFail.pagination_state, "unknown_latest_failed");
+
+  // Concurrent: stale failure starts first, newer success finishes second -> must NOT overwrite newer success!
+  seqMode = "concurrent";
+  const p1 = seqJobs.waitForJob(seqJob.id, 0).catch((e: Error) => e);
+  await new Promise((r) => setTimeout(r, 5));
+  const p2 = seqJobs.waitForJob(seqJob.id, 0);
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.ok(r1 instanceof Error);
+  assert.equal((r2 as { events_drained_complete: unknown }).events_drained_complete, true);
+  const afterConc = seqJobs.getStatus(seqJob.id) as Record<string, unknown>;
+  assert.equal(afterConc.events_drained_complete, true);
+  assert.equal(afterConc.pagination_state, "drained");
+});
+
+test("JobManager exposes Worker-reported phase/budget visibility while keeping real solver activity unknown", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  let seq = 1;
+  const fakeClient = {
+    getRoom: async () => ({ id: "room-prog-1", kind: "direct" }),
+    sendMessage: async (roomId: string, _segments: unknown, idempotencyKey?: string) => ({
+      id: `m-${idempotencyKey}`,
+      room_id: roomId,
+      created_at: new Date().toISOString(),
+    }),
+    listRoomEvents: async (_roomId: string, afterSeq: number) => ({
+      items: events.filter((e) => Number(e.room_seq) > afterSeq),
+      has_more: false,
+    }),
+    listPresentationEvents: async () => ({ items: [], has_more: false }),
+  } as never;
+
+  const jobs = new JobManager(fakeClient, {
+    defaultWaitSeconds: 1,
+    pollIntervalMs: 25,
+    inlineDocumentMaxChars: 1000,
+    approvalPolicy: { mode: "manual" },
+  } as never);
+
+  const job = {
+    id: "job-prog-1",
+    roomId: "room-prog-1",
+    agentActorId: "agent-1",
+    agentName: "cst worker",
+    triggerMessageId: "trig-1",
+    seenTrigger: true,
+    status: "running",
+    cursorSeq: 1,
+    replies: [],
+    replyMessageIds: new Set<string>(),
+    replySequences: new Map<string, number>(),
+    cardsByMessageId: new Map(),
+    processedCardVersions: new Map(),
+    autoApprovals: [],
+    replied: false,
+    runStatus: "active",
+    runId: "run-1",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  (jobs as unknown as { jobs: Map<string, unknown> }).jobs.set(job.id, job);
+
+  // 1) Before any Worker reply: delivered is none, initial_task unconfirmed, followup_inputs none
+  const initial = jobs.getStatus(job.id) as { progress_channels: Record<string, Record<string, unknown>> };
+  assert.equal(initial.progress_channels.delivered?.status, "none");
+  assert.equal((initial.progress_channels.delivered?.initial_task as { status: string }).status, "unconfirmed");
+  assert.equal((initial.progress_channels.delivered?.followup_inputs as { status: string }).status, "none");
+  assert.equal(initial.progress_channels.worker_reported?.status, "unknown");
+  assert.equal(initial.progress_channels.worker_reported?.phase, "unknown");
+  assert.equal(initial.progress_channels.worker_reported?.budget, "unknown");
+  assert.equal(initial.progress_channels.real_solver_activity?.status, "unknown");
+
+  // 2) Unrelated initial Worker reply arrives first -> initial_worker_replied, followup_inputs still none
+  const initReply = {
+    id: "worker-init-1",
+    tenant_id: "t1",
+    room_id: "room-prog-1",
+    room_seq: ++seq,
+    author: { id: "agent-1", tenant_id: "t1", kind: "agent", display_name: "cst worker" },
+    message_kind: "conversation",
+    raw_message: "收到，开始检查。",
+    segments: [{ type: "text", content: "收到，开始检查。" }],
+    attachments: [],
+    created_at: new Date().toISOString(),
+  };
+  events.push({ room_seq: seq, occurred_at: initReply.created_at, payload: { kind: "message.created", message: initReply } });
+  const afterInit = await jobs.waitForJob(job.id, 0);
+  assert.equal(afterInit.progress.progress_channels.delivered.status, "initial_worker_replied");
+  assert.equal(afterInit.progress.progress_channels.delivered.initial_task.status, "worker_replied");
+  assert.equal(afterInit.progress.progress_channels.delivered.followup_inputs.status, "none");
+  assert.equal(afterInit.progress.worker_reported_progress.phase, "unknown");
+  assert.equal(afterInit.progress.worker_reported_progress.budget, "unknown");
+
+  // 3) Send follow-up input AFTER prior unrelated reply -> must be followup_committed_unconfirmed (NOT worker_replied!)
+  await jobs.sendInput(job.id, "status?", "prog-key-001");
+  const afterSend1 = jobs.getStatus(job.id) as { progress_channels: Record<string, Record<string, unknown>> };
+  assert.equal(afterSend1.progress_channels.delivered?.status, "followup_committed_unconfirmed");
+  assert.equal((afterSend1.progress_channels.delivered?.followup_inputs as { status: string }).status, "committed_unconfirmed");
+  assert.equal(afterSend1.progress_channels.delivered?.committed_count, 1);
+  assert.equal(afterSend1.progress_channels.delivered?.worker_replied_count, 0);
+  assert.equal(afterSend1.progress_channels.delivered?.unconfirmed_count, 1);
+
+  // 4) Worker posts a message with mismatched reply_to_message_id -> followup must STILL be unconfirmed!
+  const mismatchedMsg = {
+    id: "worker-mismatch-1",
+    tenant_id: "t1",
+    room_id: "room-prog-1",
+    room_seq: ++seq,
+    author: { id: "agent-1", tenant_id: "t1", kind: "agent", display_name: "cst worker" },
+    message_kind: "conversation",
+    raw_message: "阶段: 第1批预处理",
+    reply_to_message_id: "unrelated-msg-999",
+    segments: [{ type: "text", content: "阶段: 第1批预处理" }],
+    attachments: [],
+    created_at: new Date().toISOString(),
+  };
+  events.push({ room_seq: seq, occurred_at: mismatchedMsg.created_at, payload: { kind: "message.created", message: mismatchedMsg } });
+  const afterMismatch = await jobs.waitForJob(job.id, 0);
+  assert.equal(afterMismatch.progress.progress_channels.delivered.status, "followup_committed_unconfirmed");
+  assert.equal(afterMismatch.progress.progress_channels.delivered.followup_inputs.status, "committed_unconfirmed");
+  assert.equal(afterMismatch.progress.progress_channels.delivered.followup_inputs.receipts[0]?.delivery_status, "unknown");
+
+  // 5) Send second follow-up, then Worker replies ONLY to first follow-up -> partial_followups_worker_replied
+  await jobs.sendInput(job.id, "budget?", "prog-key-002");
+  const repMsg1 = {
+    id: "worker-rep-1",
+    tenant_id: "t1",
+    room_id: "room-prog-1",
+    room_seq: ++seq,
+    author: { id: "agent-1", tenant_id: "t1", kind: "agent", display_name: "cst worker" },
+    message_kind: "conversation",
+    raw_message: "阶段: 第2批扫描\n预算: 4/16",
+    reply_to_message_id: "m-prog-key-001",
+    segments: [{ type: "text", content: "阶段: 第2批扫描\n预算: 4/16" }],
+    attachments: [],
+    created_at: new Date().toISOString(),
+  };
+  events.push({ room_seq: seq, occurred_at: repMsg1.created_at, payload: { kind: "message.created", message: repMsg1 } });
+  const afterPartial = await jobs.waitForJob(job.id, 0);
+  assert.equal(afterPartial.progress.progress_channels.delivered.status, "partial_followups_worker_replied");
+  assert.equal(afterPartial.progress.progress_channels.delivered.followup_inputs.status, "partial_worker_replied");
+  assert.equal(afterPartial.progress.progress_channels.delivered.worker_replied_count, 1);
+  assert.equal(afterPartial.progress.progress_channels.delivered.unconfirmed_count, 1);
+  assert.equal(afterPartial.progress.progress_channels.delivered.followup_inputs.receipts[0]?.delivery_status, "worker_replied");
+  assert.equal(afterPartial.progress.progress_channels.delivered.followup_inputs.receipts[1]?.delivery_status, "unknown");
+
+  // 6) Worker replies to second follow-up -> all_followups_worker_replied, while real_solver_activity stays unknown
+  const repMsg2 = {
+    id: "worker-rep-2",
+    tenant_id: "t1",
+    room_id: "room-prog-1",
+    room_seq: ++seq,
+    author: { id: "agent-1", tenant_id: "t1", kind: "agent", display_name: "cst worker" },
+    message_kind: "conversation",
+    raw_message: "预算已回报 4/16",
+    reply_to_message_id: "m-prog-key-002",
+    segments: [{ type: "text", content: "预算已回报 4/16" }],
+    attachments: [],
+    created_at: new Date().toISOString(),
+  };
+  events.push({ room_seq: seq, occurred_at: repMsg2.created_at, payload: { kind: "message.created", message: repMsg2 } });
+  const afterRep = await jobs.waitForJob(job.id, 0);
+  assert.equal(afterRep.progress.progress_channels.delivered.status, "all_followups_worker_replied");
+  assert.equal(afterRep.progress.progress_channels.delivered.followup_inputs.status, "all_worker_replied");
+  assert.equal(afterRep.progress.progress_channels.delivered.unconfirmed_count, 0);
+  const wr = afterRep.progress.worker_reported_progress;
+  assert.notEqual(wr.phase, "unknown");
+  assert.equal((wr.phase as { value: string }).value, "第2批扫描");
+  assert.equal((wr.phase as { verified_by_solver: boolean }).verified_by_solver, false);
+  assert.equal((wr.phase as { source_message_id: string }).source_message_id, "worker-rep-1");
+  assert.notEqual(wr.budget, "unknown");
+  assert.equal((wr.budget as { used: number }).used, 4);
+  assert.equal((wr.budget as { limit: number }).limit, 16);
+  assert.equal((wr.budget as { raw: string }).raw, "4/16");
+  assert.equal((wr.budget as { verified_by_solver: boolean }).verified_by_solver, false);
+  assert.equal(afterRep.progress.cst_execution_observability.budget_count, "unknown");
+  assert.equal(afterRep.progress.progress_channels.real_solver_activity.status, "unknown");
 });
